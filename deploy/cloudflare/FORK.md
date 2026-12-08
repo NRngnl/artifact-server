@@ -146,3 +146,26 @@ The existing 15-minute scheduled handler reconciles missed policy updates, retai
 manual non-member email rules and non-email rules while removing deactivated
 members and adding active members plus the bootstrap administrator.
 
+
+## Upstream sync status
+
+Last reviewed against upstream `main` at `0fb904c` (2026-12-08). Upstream added
+OIDC provider claim mapping for Entra ID (configurable subject claim, audience
+override, PKCE rule), short-lived MCP upload grants, a sign-in page for
+provider accounts that are not admitted, exact OIDC issuer matching, and
+dependency and CI updates. None of these supersede a fork change, so every
+section above is still fork-only:
+
+- Auto-admission complements upstream's refusal page: with it off, an unknown
+  OIDC user sees upstream's "not admitted" page; with it on, a verified user is
+  admitted instead. Upstream treats a missing `email_verified` claim as verified
+  (common with Entra ID), so enable auto-admission only with an IdP you trust
+  to assert email ownership.
+- Access login and the Access JWT guard verify `Cf-Access-Jwt-Assertion`, which
+  upstream's OIDC and MCP bearer verifiers do not handle. An Access user who is
+  not admitted still receives the JSON refusal, not upstream's page.
+- Access policy sync, flat content-host suffixes, and group stack names have no
+  upstream counterpart.
+
+Fork tests do not claim upstream conformance IDs; upstream now uses AUTH-029 for
+provider claim mapping and AUTH-034 for the refusal page.
