@@ -53,7 +53,7 @@ class AccessSyncFailure extends Error {
   override readonly name = "AccessSyncFailure";
 }
 
-/** Decorate a repository so admit/deactivate update the Access policy. */
+/** Decorate a repository so admit/activate/deactivate update the Access policy. */
 export function withAccessPolicySync(
   repository: IdentityRepository,
   config: AccessPolicySyncConfig,
@@ -82,6 +82,17 @@ export function withAccessPolicySync(
     listApiKeys: (...args) => repository.listApiKeys(...args),
     revokeApiKey: (...args) => repository.revokeApiKey(...args),
     rotateApiKey: (...args) => repository.rotateApiKey(...args),
+    updateMemberDisplayName: (...args) => repository.updateMemberDisplayName(...args),
+    updateMemberRole: (...args) => repository.updateMemberRole(...args),
+    activateMember: async (installationId, memberId, updatedAt) => {
+      const member = await repository.activateMember(
+        installationId,
+        memberId,
+        updatedAt,
+      );
+      await sync("add", member.email);
+      return member;
+    },
     admitMember: async (command) => {
       const member = await repository.admitMember(command);
       await sync("add", member.email);

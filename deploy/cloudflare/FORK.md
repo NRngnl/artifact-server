@@ -83,9 +83,9 @@ opt-in fields add Cloudflare Access as defense in depth:
 - `autoAdmitOidcMembers` (requires OIDC or Access login) admits a verified user with no
   member record as `member`. An administrator's deactivation is never undone
   by a later login.
-- `accessSyncPolicyId` + `accessSyncApiTokenSecretRef` add each admitted
-  member's email to the reusable policy's include list and remove it on
-  deactivation. The token needs Access policy edit on the account and is read
+- `accessSyncPolicyId` + `accessSyncApiTokenSecretRef` add each admitted or
+  reactivated member's email to the reusable policy's include list and remove
+  it on deactivation. Display-name and role changes do not touch the policy. The token needs Access policy edit on the account and is read
   from `ARTIFACT_SERVER_CF_ACCESS_SYNC_API_TOKEN`. The bootstrap administrator
   is never removed and the list is never emptied. Sync failures only log a
   warning. The API has no atomic list edit (GET then PUT), so concurrent edits
@@ -149,23 +149,32 @@ members and adding active members plus the bootstrap administrator.
 
 ## Upstream sync status
 
-Last reviewed against upstream `main` at `0fb904c` (2026-12-08). Upstream added
-OIDC provider claim mapping for Entra ID (configurable subject claim, audience
-override, PKCE rule), short-lived MCP upload grants, a sign-in page for
-provider accounts that are not admitted, exact OIDC issuer matching, and
-dependency and CI updates. None of these supersede a fork change, so every
-section above is still fork-only:
+Last reviewed against upstream `main` at `3bc81d4` (2026-12-09). Since the
+previous review (`0fb904c`), upstream added member management (reactivation,
+display-name edits, and role changes, with the local owner protected), a
+configurable absolute browser session lifetime (`sessionLifetimeHours`,
+1-720 hours, default 12), and dependency security updates. Earlier upstream
+work added OIDC provider claim mapping for Entra ID, short-lived MCP upload
+grants, a sign-in page for provider accounts that are not admitted, and exact
+OIDC issuer matching. None of these supersede a fork change, so every section
+above is still fork-only:
 
 - Auto-admission complements upstream's refusal page: with it off, an unknown
   OIDC user sees upstream's "not admitted" page; with it on, a verified user is
   admitted instead. Upstream treats a missing `email_verified` claim as verified
   (common with Entra ID), so enable auto-admission only with an IdP you trust
-  to assert email ownership.
+  to assert email ownership. A deactivated member is still never re-admitted by
+  login; an administrator can now reactivate them with upstream's member
+  management.
 - Access login and the Access JWT guard verify `Cf-Access-Jwt-Assertion`, which
   upstream's OIDC and MCP bearer verifiers do not handle. An Access user who is
-  not admitted still receives the JSON refusal, not upstream's page.
+  not admitted still receives the JSON refusal, not upstream's page. Access
+  login sessions use upstream's `sessionLifetimeHours`; keep the Access
+  application's session duration at least that long.
 - Access policy sync, flat content-host suffixes, and group stack names have no
-  upstream counterpart.
+  upstream counterpart. Policy sync now also covers upstream's member
+  reactivation.
 
 Fork tests do not claim upstream conformance IDs; upstream now uses AUTH-029 for
-provider claim mapping and AUTH-034 for the refusal page.
+provider claim mapping, AUTH-030 through AUTH-032 for member management,
+AUTH-033 for the session lifetime, and AUTH-034 for the refusal page.

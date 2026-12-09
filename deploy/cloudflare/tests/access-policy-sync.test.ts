@@ -138,6 +138,23 @@ describe("Cloudflare Access policy sync", () => {
     expect(server.include).toContainEqual({email: {email: bootstrapEmail}});
   });
 
+  test("reactivation adds the email back and renames or role changes do not sync", async () => {
+    const member = await admit("ada@example.com");
+    await repository.deactivateMember(installationId, member.id, "2026-01-02T00:00:00.000Z");
+    expect(server.include).toEqual([{email: {email: bootstrapEmail}}]);
+    await repository.activateMember(installationId, member.id, "2026-01-03T00:00:00.000Z");
+    expect(server.include).toEqual([
+      {email: {email: bootstrapEmail}},
+      {email: {email: "ada@example.com"}},
+    ]);
+    const putsBefore = server.puts.length;
+    await repository.updateMemberDisplayName(
+      installationId, member.id, "Ada L.", "2026-01-04T00:00:00.000Z");
+    await repository.updateMemberRole(
+      installationId, member.id, "administrator", "2026-01-04T00:00:00.000Z");
+    expect(server.puts.length).toBe(putsBefore);
+  });
+
   test("removal that would empty the include list is refused", async () => {
     server.include = [{email: {email: "solo@example.com"}}];
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
