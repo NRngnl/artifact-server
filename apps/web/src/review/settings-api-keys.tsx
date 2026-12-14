@@ -45,8 +45,11 @@ export function formatDatetimeLocalMinimum(now: Date): string {
   return new Date(localMilliseconds).toISOString().slice(0, 16);
 }
 
-/** Administrator-only managed API key issuance and lifecycle surface. */
-export function ApiKeysScreen() {
+/**
+ * Managed API keys. Administrators issue, rotate, and revoke every key; a
+ * member sees only the keys issued to them and can rotate those.
+ */
+export function ApiKeysScreen({administrator}: {readonly administrator: boolean}) {
   const [apiKeys, setApiKeys] = useState<readonly ManagedApiKey[]>([]);
   const [members, setMembers] = useState<readonly InstallationMember[]>([]);
   const [issued, setIssued] = useState<IssuedApiKey | null>(null);
@@ -67,7 +70,7 @@ export function ApiKeysScreen() {
     try {
       const [loadedKeys, loadedMembers] = await Promise.all([
         api.apiKeys(),
-        api.members(),
+        administrator ? api.members() : Promise.resolve([]),
       ]);
       setApiKeys(loadedKeys);
       setMembers(loadedMembers);
@@ -142,7 +145,7 @@ export function ApiKeysScreen() {
   return (
     <div className="flex flex-col gap-8">
       <PageHeader
-        actions={(
+        actions={administrator ? (
           <Dialog onOpenChange={setIssueOpen} open={issueOpen}>
             <DialogTrigger render={<Button type="button" />}>Issue API key</DialogTrigger>
             <DialogContent className="sm:max-w-xl">
@@ -153,7 +156,10 @@ export function ApiKeysScreen() {
                   a future expiration.
                 </DialogDescription>
               </DialogHeader>
-              <div className="grid max-h-[60svh] gap-5 overflow-y-auto pr-1">
+              {/* The scroll area clips sideways too, so it pads both sides by 4 px and takes the same back as margin.
+                  A field's focus outline, which reaches 3 px outside it, stays inside the clip, and the fields keep
+                  the title's left edge. */}
+              <div className="-mx-1 grid max-h-[60svh] gap-5 overflow-y-auto px-1">
                 <div className="grid gap-2">
                   <Label htmlFor="api-key-name">Name</Label>
                   <Input
@@ -227,9 +233,11 @@ export function ApiKeysScreen() {
               </DialogFooter>
             </DialogContent>
           </Dialog>
-        )}
-        description="Managed API keys have explicit capabilities, a required expiration, and revocation. Secrets are never shown again."
-        eyebrow="Administration"
+        ) : null}
+        description={administrator
+          ? "Managed API keys have explicit capabilities, a required expiration, and revocation. Secrets are never shown again."
+          : "These are the API keys an administrator issued to you. Rotating a key shows its new secret once and stops the old secret immediately. Ask an administrator to issue or revoke a key."}
+        eyebrow={administrator ? "Administration" : "Your account"}
         title="API keys"
       />
 
@@ -242,8 +250,10 @@ export function ApiKeysScreen() {
         : apiKeys.length === 0
           ? (
             <StatePanel
-              description="Issue a scoped key for automation or a compatible self-hosted MCP client."
-              title="No managed API keys"
+              description={administrator
+                ? "Issue a scoped key for automation or a compatible self-hosted MCP client."
+                : "An administrator issues API keys. Ask one to issue a key for you; it will appear here so you can rotate it."}
+              title={administrator ? "No managed API keys" : "No API keys issued to you"}
             />
           )
           : (
@@ -281,30 +291,32 @@ export function ApiKeysScreen() {
                         >
                           Rotate
                         </Button>
-                        <Dialog>
-                          <DialogTrigger render={<Button size="xs" type="button" variant="ghost" />}>
-                            Revoke
-                          </DialogTrigger>
-                          <DialogContent>
-                            <DialogHeader>
-                              <DialogTitle>Revoke API key</DialogTitle>
-                              <DialogDescription>
-                                Requests using {apiKey.name} will stop immediately. Revocation does
-                                not remove prior action attribution.
-                              </DialogDescription>
-                            </DialogHeader>
-                            <DialogFooter>
-                              <Button
-                                disabled={pending}
-                                onClick={() => void revoke(apiKey.id)}
-                                type="button"
-                                variant="destructive"
-                              >
-                                {pending ? "Revoking…" : "Revoke API key"}
-                              </Button>
-                            </DialogFooter>
-                          </DialogContent>
-                        </Dialog>
+                        {administrator ? (
+                          <Dialog>
+                            <DialogTrigger render={<Button size="xs" type="button" variant="ghost" />}>
+                              Revoke
+                            </DialogTrigger>
+                            <DialogContent>
+                              <DialogHeader>
+                                <DialogTitle>Revoke API key</DialogTitle>
+                                <DialogDescription>
+                                  Requests using {apiKey.name} will stop immediately. Revocation does
+                                  not remove prior action attribution.
+                                </DialogDescription>
+                              </DialogHeader>
+                              <DialogFooter>
+                                <Button
+                                  disabled={pending}
+                                  onClick={() => void revoke(apiKey.id)}
+                                  type="button"
+                                  variant="destructive"
+                                >
+                                  {pending ? "Revoking…" : "Revoke API key"}
+                                </Button>
+                              </DialogFooter>
+                            </DialogContent>
+                          </Dialog>
+                        ) : null}
                       </div>
                     )
                     : null}
