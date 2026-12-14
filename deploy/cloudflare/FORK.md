@@ -149,14 +149,17 @@ members and adding active members plus the bootstrap administrator.
 
 ## Upstream sync status
 
-Last reviewed against upstream `main` at `3bc81d4` (2026-12-09). Since the
-previous review (`0fb904c`), upstream added member management (reactivation,
+Last reviewed against upstream `main` at `e9dc34e` (2026-12-14). Since the
+previous review (`3bc81d4`), upstream let members view and rotate their own
+API keys from an interactive browser session (AUTH-035, never through an API
+key), documented member roles and API key rotation, and fixed the settings
+dialog layout. Earlier upstream work added member management (reactivation,
 display-name edits, and role changes, with the local owner protected), a
 configurable absolute browser session lifetime (`sessionLifetimeHours`,
-1-720 hours, default 12), and dependency security updates. Earlier upstream
-work added OIDC provider claim mapping for Entra ID, short-lived MCP upload
-grants, a sign-in page for provider accounts that are not admitted, and exact
-OIDC issuer matching. None of these supersede a fork change, so every section
+1-720 hours, default 12), dependency security updates, OIDC provider claim
+mapping for Entra ID, short-lived MCP upload grants, a sign-in page for
+provider accounts that are not admitted, and exact OIDC issuer matching.
+None of these supersede a fork change, so every section
 above is still fork-only:
 
 - Auto-admission complements upstream's refusal page: with it off, an unknown
@@ -170,11 +173,14 @@ above is still fork-only:
   upstream's OIDC and MCP bearer verifiers do not handle. An Access user who is
   not admitted still receives the JSON refusal, not upstream's page. Access
   login sessions use upstream's `sessionLifetimeHours`; keep the Access
-  application's session duration at least that long.
+  application's session duration at least that long. Access login issues a
+  normal application session, so members signed in through Access can use
+  upstream's API key self-rotation; API keys and requests without that session cannot.
 - Access policy sync, flat content-host suffixes, and group stack names have no
   upstream counterpart. Policy sync now also covers upstream's member
   reactivation.
 
 Fork tests do not claim upstream conformance IDs; upstream now uses AUTH-029 for
 provider claim mapping, AUTH-030 through AUTH-032 for member management,
-AUTH-033 for the session lifetime, and AUTH-034 for the refusal page.
+AUTH-033 for the session lifetime, AUTH-034 for the refusal page, and AUTH-035
+for member API key self-rotation.
