@@ -4,20 +4,30 @@ This file documents behavior added by this fork on top of upstream Artifact
 Server. It is kept separate so upstream docs stay unchanged and easy to sync.
 Read it together with [README.md](README.md).
 
-## Opt-in OIDC auto-admission
+## Opt-in Access auto-admission
 
-With `autoAdmitOidcMembers: true` (Worker env
-`ARTIFACT_SERVER_AUTO_ADMIT_OIDC_MEMBERS=true`), a verified OIDC or Access identity
-with no member record is admitted as `member`. It is off by default. The
-bootstrap administrator rule still wins on an empty installation, unverified
-emails are refused, and a member deactivated by an administrator is never
-re-admitted by login. Proved by `tests/conformance/oidc-auto-admit.test.ts`.
+With `accessLogin: true` and `autoAdmitOidcMembers: true` (Worker env
+`ARTIFACT_SERVER_AUTO_ADMIT_OIDC_MEMBERS=true`), a verified Access identity with
+no member record is admitted as `member` on its first browser sign-in. It is
+off by default. The fork maps the flag onto upstream's automatic admission
+policy for the `cloudflare-access:<teamDomain>` provider, so upstream's rules
+apply: the bootstrap administrator rule still wins on an empty installation,
+admission never grants administrator, only browser sign-in admits (API keys
+and bearer requests never do), and a member deactivated by an administrator is
+never re-admitted by login. Proved by `tests/conformance/access-login.test.ts`.
+
+For OIDC login, use upstream's `oidcAutoAdmit` (and optionally
+`oidcAllowedEmailDomains`) instead. The field name `autoAdmitOidcMembers` is
+kept for existing deployments, but deployment input validation and the Worker
+now refuse it without Access login. A deployment that set it with OIDC must
+switch to `oidcAutoAdmit: true`; note that upstream requires the ID token's
+`email_verified` claim to be exactly `true`.
 
 ### Additional deployment fields
 
 | Field | Required | Meaning |
 |---|---|---|
-| `autoAdmitOidcMembers` | no | `true` admits verified OIDC users without a member record as `member`; requires OIDC; default off |
+| `autoAdmitOidcMembers` | no | `true` admits verified Access users without a member record as `member`; requires `accessLogin`; default off (OIDC uses upstream `oidcAutoAdmit`) |
 | `accessSyncPolicyId` | with `accessSyncApiTokenSecretRef` | Cloudflare Access reusable policy whose email include list mirrors active members |
 | `accessSyncApiTokenSecretRef` | with `accessSyncPolicyId` | Secret reference for an API token with Access policy edit; value comes from `ARTIFACT_SERVER_CF_ACCESS_SYNC_API_TOKEN` |
 | `accessTeamDomain` | with `accessAudiences` | `https://<team>.cloudflareaccess.com`; enables `Cf-Access-Jwt-Assertion` enforcement |
@@ -80,7 +90,7 @@ opt-in fields add Cloudflare Access as defense in depth:
 }
 ```
 
-- `autoAdmitOidcMembers` (requires OIDC or Access login) admits a verified user with no
+- `autoAdmitOidcMembers` (requires Access login) admits a verified user with no
   member record as `member`. An administrator's deactivation is never undone
   by a later login.
 - `accessSyncPolicyId` + `accessSyncApiTokenSecretRef` add each admitted or
@@ -149,38 +159,59 @@ members and adding active members plus the bootstrap administrator.
 
 ## Upstream sync status
 
-Last reviewed against upstream `main` at `e9dc34e` (2026-12-14). Since the
-previous review (`3bc81d4`), upstream let members view and rotate their own
-API keys from an interactive browser session (AUTH-035, never through an API
-key), documented member roles and API key rotation, and fixed the settings
-dialog layout. Earlier upstream work added member management (reactivation,
-display-name edits, and role changes, with the local owner protected), a
-configurable absolute browser session lifetime (`sessionLifetimeHours`,
-1-720 hours, default 12), dependency security updates, OIDC provider claim
-mapping for Entra ID, short-lived MCP upload grants, a sign-in page for
-provider accounts that are not admitted, and exact OIDC issuer matching.
-None of these supersede a fork change, so every section
-above is still fork-only:
+Last reviewed against upstream `main` at `dce7e5e` (2026-12-15). Since the
+previous review (`e9dc34e`), upstream added opt-in OIDC automatic admission
+(`oidcAutoAdmit`, `oidcAllowedEmailDomains`, AUTH-037, decision 0033), OIDC
+group roles with Keycloak directory sync (AUTH-040 to AUTH-044), artifact
+owners with an opt-in `restricted` access setting and owner handover
+(VIS-001 to VIS-006), a per-artifact Review mode default with a `?mode=` link
+override (ART-012, PRV-006), public short links at `/review/<artifact id>`
+(AUTH-036), native Markdown previews (MDV-001 to MDV-004), and a broad Review,
+sharing and Settings UI modernization for desktop and mobile.
 
-- Auto-admission complements upstream's refusal page: with it off, an unknown
-  OIDC user sees upstream's "not admitted" page; with it on, a verified user is
-  admitted instead. Upstream treats a missing `email_verified` claim as verified
-  (common with Entra ID), so enable auto-admission only with an IdP you trust
-  to assert email ownership. A deactivated member is still never re-admitted by
-  login; an administrator can now reactivate them with upstream's member
-  management.
+Upstream's OIDC automatic admission supersedes the fork's generic
+auto-admission:
+
+- The fork's own admission code in the installation access service, its
+  `findMemberByEmail` repository additions, the `autoAdmitExternalMembers`
+  adapter option, and `tests/conformance/oidc-auto-admit.test.ts` were removed
+  in favor of upstream's implementation and AUTH-037 tests.
+- `autoAdmitOidcMembers` now only enables admission for Access login, through
+  upstream's admission policy (see "Opt-in Access auto-admission" above).
+  Access login identities assert a verified email, because Access only issues
+  assertions after its identity provider signs the person in.
+- Access login middleware treats "not admitted" from the identity check as a
+  session mismatch, so the browser sign-in path (the only one that may admit)
+  decides admission.
+- One small core change from the old fork admission code is kept: when an
+  external subject is already bound to an active member, the access service
+  returns that member without rewriting the binding, so the per-request Access
+  identity check stays read-only.
+
+Every other section above is still fork-only:
+
 - Access login and the Access JWT guard verify `Cf-Access-Jwt-Assertion`, which
-  upstream's OIDC and MCP bearer verifiers do not handle. An Access user who is
-  not admitted still receives the JSON refusal, not upstream's page. Access
-  login sessions use upstream's `sessionLifetimeHours`; keep the Access
-  application's session duration at least that long. Access login issues a
-  normal application session, so members signed in through Access can use
-  upstream's API key self-rotation; API keys and requests without that session cannot.
+  upstream's OIDC and MCP bearer verifiers do not handle. Access login reports
+  no groups claim, so upstream group roles never apply to it; group roles are
+  not wired into the Cloudflare Worker. An Access user who is not admitted
+  still receives the JSON refusal, not upstream's page. Access login sessions
+  use upstream's `sessionLifetimeHours`; keep the Access application's session
+  duration at least that long. Members signed in through Access can use
+  upstream's API key self-rotation.
 - Access policy sync, flat content-host suffixes, and group stack names have no
-  upstream counterpart. Policy sync now also covers upstream's member
-  reactivation.
+  upstream counterpart. Policy sync passes through upstream's new
+  `findMemberByExternalIdentity` lookup and also covers members restored or
+  removed by upstream group roles, since those use the same activate and
+  deactivate operations. Upstream's `/review/<artifact id>` short links
+  redirect to flat content hosts when a suffix is configured.
+- Upstream moved the review iframe into a shared `ReviewDocumentFrame` that
+  may mount before its document is ready. The fork's frame URL carries the
+  issued content host, so the frame is remounted when that URL changes rather
+  than reusing a frame that already reported ready.
 
 Fork tests do not claim upstream conformance IDs; upstream now uses AUTH-029 for
 provider claim mapping, AUTH-030 through AUTH-032 for member management,
-AUTH-033 for the session lifetime, AUTH-034 for the refusal page, and AUTH-035
-for member API key self-rotation.
+AUTH-033 for the session lifetime, AUTH-034 for the refusal page, AUTH-035 for
+member API key self-rotation, AUTH-036 for public short links, AUTH-037 for
+OIDC automatic admission, and AUTH-040 through AUTH-044 for group roles and
+directory sync.
