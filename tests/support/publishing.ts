@@ -9,13 +9,15 @@ import { apiHeaders } from "./runtime-harness.js";
 
 const publishResponseSchema = z.object({
   artifact: z.object({
-    accessSetting: z.enum(["account_required", "public_link"]),
+    accessSetting: z.enum(["account_required", "public_link", "restricted"]),
     createdAt: z.string(),
     currentVersionId: z.string(),
     deletedAt: z.string().nullable(),
     id: z.string(),
     name: z.string(),
+    ownerPrincipalId: z.string().nullable(),
     projectId: z.string(),
+    reviewMode: z.enum(["annotate", "interact"]),
     tags: z.array(z.string()),
   }),
   links: z.object({artifact: z.url(), review: z.url(), version: z.url()}),
@@ -63,13 +65,14 @@ export function parsePublishResponse(value: z.input<typeof publishResponseSchema
 }
 
 export interface PublishNewInput {
-  readonly accessSetting: "account_required" | "public_link";
+  readonly accessSetting: "account_required" | "public_link" | "restricted";
   readonly content: string;
   readonly idempotencyKey: string;
   readonly mediaType?: string;
   readonly name?: string;
   readonly path?: string;
   readonly projectId?: string;
+  readonly reviewMode?: "annotate" | "interact";
   readonly tags?: readonly string[];
 }
 
@@ -99,16 +102,17 @@ export async function publishNew(
   await requireSuccessfulUploads(
     uploadEveryStagedFile(installation, upload.body, [file]),
   );
+  const target = {
+    accessSetting: input.accessSetting,
+    kind: "new_artifact" as const,
+    name: input.name ?? "Test artifact",
+    tags: [...(input.tags ?? [])],
+  };
   return commitStagedUpload(
     installation,
     upload.body,
     input.idempotencyKey,
-    {
-      accessSetting: input.accessSetting,
-      kind: "new_artifact",
-      name: input.name ?? "Test artifact",
-      tags: [...(input.tags ?? [])],
-    },
+    input.reviewMode === undefined ? target : {...target, reviewMode: input.reviewMode},
   );
 }
 
@@ -225,9 +229,10 @@ export async function commitStagedUpload(
 
 const commitTargetSchema = z.discriminatedUnion("kind", [
   z.object({
-    accessSetting: z.enum(["account_required", "public_link"]),
+    accessSetting: z.enum(["account_required", "public_link", "restricted"]),
     kind: z.literal("new_artifact"),
     name: z.string(),
+    reviewMode: z.enum(["annotate", "interact"]).optional(),
     tags: z.array(z.string()).optional(),
   }),
   z.object({

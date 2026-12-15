@@ -172,6 +172,7 @@ const maximumJsonRequestBytes = 1_500_000;
 const accessSettingSchema = z.enum([
   accessSettings.accountRequired,
   accessSettings.publicLink,
+  accessSettings.restricted,
 ]);
 const artifactTagsSchema = z.array(z.string()).default([]);
 const projectIdSchema = z.string().trim().min(1).max(200);
@@ -204,6 +205,7 @@ const commitUploadSchema = z.object({
       accessSetting: accessSettingSchema.default(accessSettings.accountRequired),
       kind: z.literal("new_artifact"),
       name: z.string().min(1).max(200),
+      reviewMode: z.enum(["annotate", "interact"]).default("annotate"),
       tags: artifactTagsSchema,
     }).strict(),
     z.object({
@@ -251,12 +253,21 @@ const restoreVersionSchema = z.object({
 });
 const changeAccessSchema = z.object({
   accessSetting: accessSettingSchema,
+  expectedAccessSetting: accessSettingSchema.optional(),
   expectedCurrentVersionId: z.string().min(1).max(200),
+});
+const transferOwnershipSchema = z.object({
+  expectedCurrentVersionId: z.string().min(1).max(200),
+  ownerPrincipalId: z.string().trim().min(1).max(200),
 });
 const changeTagsSchema = z.object({
   expectedCurrentVersionId: z.string().min(1).max(200),
   tags: artifactTagsSchema,
 });
+const changeReviewModeSchema = z.object({
+  expectedCurrentVersionId: z.string().min(1).max(200),
+  reviewMode: z.enum(["annotate", "interact"]),
+}).strict();
 const comparisonQuerySchema = z.object({
   fromVersionId: z.string().min(1).max(200),
   toVersionId: z.string().min(1).max(200),
@@ -799,8 +810,16 @@ export function createHttpApp(
   app.on(
     ["GET", "HEAD"],
     ["/review", "/review/*"],
-    (context) =>
-      serveWebAsset(context, dependencies, "/review.html", "application-shell"),
+    async (context) => {
+      const shortLink = await resolvePublicShortLink(context, dependencies);
+      if (shortLink !== null) return shortLink;
+      return serveWebAsset(
+        context,
+        dependencies,
+        "/review.html",
+        "application-shell",
+      );
+    },
   );
 
   app.on(["GET", "HEAD"], "/workbench", (context) => {
@@ -1140,14 +1159,19 @@ export function createHttpApp(
   });
 
   app.get("/api/v1/members", async (context) => {
-    const members = await runHttpApplicationEffect(
+    const listed = await runHttpApplicationEffect(
       context,
       dependencies,
       InstallationAccessService.use((access) =>
-        access.listMembers(context.get("principal"))
+        access.listMembers(context.get("principal")).pipe(
+          Effect.map((members) => ({
+            members,
+            membershipSource: access.membershipSource,
+          })),
+        )
       ),
     );
-    return context.json({members});
+    return context.json(listed);
   });
 
   app.post("/api/v1/members", boundedJsonBody, async (context) => {
@@ -2217,6 +2241,7 @@ export function createHttpApp(
         ArtifactManagementService.use((management) =>
           management.changeAccess({
             accessSetting: body.accessSetting,
+            expectedAccessSetting: body.expectedAccessSetting,
             artifactId: context.req.param("artifactId"),
             expectedCurrentVersionId: body.expectedCurrentVersionId,
             idempotencyKey: requiredIdempotencyKey(
@@ -2233,10 +2258,39 @@ export function createHttpApp(
           dependencies.contentDomain,
           state,
         ),
-        warning: body.accessSetting === accessSettings.accountRequired
+        warning: body.accessSetting !== accessSettings.publicLink
           ? "New public requests are blocked. Copies already downloaded or cached outside Artifact Server cannot be recalled."
           : null,
       });
+    },
+  );
+
+  app.put(
+    "/api/v1/artifacts/:artifactId/owner",
+    boundedJsonBody,
+    async (context) => {
+      const body = transferOwnershipSchema.parse(await context.req.json());
+      const state = await runHttpApplicationEffect(
+        context,
+        dependencies,
+        ArtifactManagementService.use((management) =>
+          management.transferOwnership({
+            artifactId: context.req.param("artifactId"),
+            expectedCurrentVersionId: body.expectedCurrentVersionId,
+            idempotencyKey: requiredIdempotencyKey(
+              context.req.header("idempotency-key"),
+            ),
+            ownerPrincipalId: body.ownerPrincipalId,
+            principal: context.get("principal"),
+            projectId: requestedProjectId(context),
+          })
+        ),
+      );
+      return context.json(artifactStateResponse(
+        responseApplicationUrl(context, dependencies),
+        dependencies.contentDomain,
+        state,
+      ));
     },
   );
 
@@ -2265,6 +2319,30 @@ export function createHttpApp(
         responseApplicationUrl(context, dependencies),
         dependencies.contentDomain,
         state,
+      ));
+    },
+  );
+
+  app.patch(
+    "/api/v1/artifacts/:artifactId/review-mode",
+    boundedJsonBody,
+    async (context) => {
+      const body = changeReviewModeSchema.parse(await context.req.json());
+      const state = await runHttpApplicationEffect(
+        context,
+        dependencies,
+        ArtifactManagementService.use((management) =>
+          management.changeReviewMode({
+            ...body,
+            artifactId: context.req.param("artifactId"),
+            idempotencyKey: requiredIdempotencyKey(context.req.header("idempotency-key")),
+            principal: context.get("principal"),
+            projectId: requestedProjectId(context),
+          })
+        ),
+      );
+      return context.json(artifactStateResponse(
+        responseApplicationUrl(context, dependencies), dependencies.contentDomain, state,
       ));
     },
   );
@@ -2681,6 +2759,68 @@ export function createHttpApp(
   });
 
   return app;
+}
+
+/**
+ * One short link per artifact: `/review/<artifact id>`, in exactly that form.
+ * A public artifact redirects to its immutable content; the trailing-slash,
+ * nested and malformed forms, and every id the caller cannot see, get the same
+ * 404 the legacy artifact route answers with, so no response can reveal whether
+ * an id is unknown, unpublished or private.
+ */
+const shortLinkPathPattern = /^\/review\/(art_[^/]*)(\/.*)?$/iu;
+const shortLinkArtifactIdPattern = /^art_[0-9a-f-]{36}$/iu;
+
+function artifactMissingResponse(context: Context): Response {
+  const response = context.json(
+    {error: {code: "ARTIFACT_NOT_FOUND", message: "Artifact not found."}},
+    404,
+  );
+  // A negative answer must not outlive a later publish in a shared cache.
+  response.headers.set("Cache-Control", "no-store");
+  return response;
+}
+
+async function resolvePublicShortLink(
+  context: Context,
+  dependencies: HttpAppDependencies,
+): Promise<Response | null> {
+  const match = shortLinkPathPattern.exec(context.req.path);
+  if (match === null) return null;
+  const [, artifactId, suffix] = match;
+  if (artifactId === undefined) return null;
+  if (suffix !== undefined) return artifactMissingResponse(context);
+  if (!shortLinkArtifactIdPattern.test(artifactId)) {
+    return artifactMissingResponse(context);
+  }
+  const outcome = await runHttpApplicationEffect(
+    context,
+    dependencies,
+    ContentAccessService.use((contentAccess) =>
+      contentAccess.resolvePublicArtifact(artifactId).pipe(
+        Effect.map((current) => ({current, kind: "public"}) as const),
+        // Only "unknown" and "not public" become the shared 404. A storage or
+        // project failure still reaches the error handler as a 5xx, so an outage
+        // is logged and never cached as a missing artifact.
+        Effect.catchTag("ArtifactNotFound", () =>
+          Effect.succeed({kind: "unavailable"} as const)),
+        Effect.catchTag("ContentSessionRequired", () =>
+          Effect.succeed({kind: "unavailable"} as const)),
+      )
+    ),
+  );
+  if (outcome.kind !== "public") return artifactMissingResponse(context);
+  const redirect = context.redirect(
+    versionBrowserUrl(
+      responseApplicationUrl(context, dependencies),
+      dependencies.contentDomain,
+      outcome.current.version.contentToken,
+    ),
+    302,
+  );
+  // A revoked or unpublished link must not survive in a browser or proxy cache.
+  redirect.headers.set("Cache-Control", "no-store");
+  return redirect;
 }
 
 function apiBearerChallenge(
@@ -4188,6 +4328,9 @@ function reviewFrameContentSecurityPolicy(contentDomain: string, requestUrl: URL
   ].join("; ");
 }
 
+/** The only web assets readable across origins: the isolated diagram renderer. */
+const markdownDiagramAssetPrefix = "/assets/markdown-diagram/";
+
 type WebAssetKind =
   | "application-shell"
   | "public-file"
@@ -4214,6 +4357,11 @@ async function serveWebAsset(
     "Referrer-Policy": "no-referrer",
     "X-Content-Type-Options": "nosniff",
   });
+  if (kind === "static-asset" && assetPath.startsWith(markdownDiagramAssetPrefix)) {
+    // Review renders Mermaid in an opaque, credential-less frame that loads
+    // this public renderer as ES modules, which browsers fetch with CORS.
+    headers.set("Access-Control-Allow-Origin", "*");
+  }
   copyAssetHeader(asset.headers, headers, "ETag");
   const assetEtag = headers.get("ETag");
   if (

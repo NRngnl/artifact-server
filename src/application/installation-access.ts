@@ -22,6 +22,7 @@ import type {
 import {
   type ApplicationSession,
   type ExternalIdentity,
+  type ExternalIdentityAdmissionPolicy,
   type InstallationMember,
   type IssuedApplicationSession,
   type IssuedManagedApiKey,
@@ -31,6 +32,12 @@ import {
   memberStatuses,
   type StoredManagedApiKey,
 } from "../core/installation-identity.js";
+import {
+  type GroupRolePolicy,
+  groupMembershipRole,
+  type MembershipSource,
+  membershipSources,
+} from "../core/group-role-policy.js";
 import {
   isHumanAdministrator,
   isInteractiveSessionPrincipal,
@@ -111,10 +118,14 @@ export interface InstallationIdentityRepository {
     installationId: string,
     email: string,
   ) => Effect.Effect<InstallationMember | null, IdentityRepositoryFailure>;
-  /** Find a member by email regardless of active/inactive status. */
   readonly findMemberByEmail: (
     installationId: string,
     email: string,
+  ) => Effect.Effect<InstallationMember | null, IdentityRepositoryFailure>;
+  readonly findMemberByExternalIdentity: (
+    installationId: string,
+    provider: string,
+    subject: string,
   ) => Effect.Effect<InstallationMember | null, IdentityRepositoryFailure>;
   readonly findActiveMemberByExternalIdentity: (
     installationId: string,
@@ -195,12 +206,6 @@ export interface IdentityIdProvider {
 
 export interface InstallationAccessDependencies {
   /**
-   * When true, verified OIDC users with no existing member record are
-   * automatically admitted with the 'member' role. A previously deactivated
-   * member is never re-admitted. Default false.
-   */
-  readonly autoAdmitExternalMembers?: boolean;
-  /**
    * Bounded-staleness cache policy for successful session and managed-key
    * authentication, keyed by installation and credential digest. Omit it to
    * apply {@link defaultAuthenticationCachePolicy}; pass `null` to disable
@@ -210,7 +215,15 @@ export interface InstallationAccessDependencies {
    */
   readonly authenticationCache?: AuthenticationCachePolicy | null;
   readonly bootstrapAdministratorEmail: string;
+  readonly externalIdentityAdmissionPolicy?: ExternalIdentityAdmissionPolicy;
   readonly clock: {readonly now: () => Date};
+  /**
+   * Issuer groups that admit external identities and set their role. When
+   * present, the groups decide admission, role, and reactivation, and the
+   * bootstrap-email rule admits no one. Omit it or pass `null` to keep
+   * administrator-managed membership.
+   */
+  readonly groupRolePolicy?: GroupRolePolicy | null;
   readonly ids: IdentityIdProvider;
   readonly installationId: string;
   readonly localBootstrapCredential: Redacted.Redacted | null;
@@ -227,6 +240,28 @@ export interface AdmitMemberCommand {
   readonly email: string;
   readonly principal: Principal;
   readonly role: MembershipRole;
+}
+
+/** One person a member directory says should be an active member. */
+export interface DirectoryMemberEntry {
+  readonly displayName: string;
+  /** Already normalized with {@link normalizeMemberEmail}. */
+  readonly email: string;
+  readonly role: MembershipRole;
+}
+
+/** What one directory reconciliation changed. */
+export interface DirectoryReconciliation {
+  readonly admitted: number;
+  readonly deactivated: number;
+  readonly reactivated: number;
+  /**
+   * Members the directory would demote or remove that stay as they are: the
+   * last active administrator, or the local-owner administrator.
+   */
+  readonly retained: number;
+  readonly roleChanged: number;
+  readonly unchanged: number;
 }
 
 export interface IssueApiKeyCommand {
@@ -259,6 +294,10 @@ export interface InstallationAccessOperations {
     Principal,
     IdentityAdmissionDenied | IdentityConflict | IdentityRepositoryFailure
   >;
+  /**
+   * Recognize an already-bound external subject without its profile. Answers
+   * null under an issuer group policy, whose groups must be read every time.
+   */
   readonly authenticateExternalSubject: (
     provider: string,
     subject: string,
@@ -342,6 +381,22 @@ export interface InstallationAccessOperations {
     IssuedApplicationSession,
     IdentityConflict | IdentityRepositoryFailure
   >;
+  /** Whether administrators or the issuer's groups decide membership. */
+  readonly membershipSource: MembershipSource;
+  /**
+   * Make the installation's human members match the given directory entries:
+   * admit, restore, or re-role each entry, and deactivate every other active
+   * member. The last active administrator and the local-owner administrator
+   * stay as they are. Only an installation with issuer group roles may do
+   * this, and an empty entry list is refused so a failed read can never
+   * empty it.
+   */
+  readonly reconcileDirectoryMembers: (
+    entries: readonly DirectoryMemberEntry[],
+  ) => Effect.Effect<
+    DirectoryReconciliation,
+    IdentityConflict | IdentityRepositoryFailure
+  >;
   readonly revokeApiKey: (
     principal: Principal,
     keyId: string,
@@ -375,10 +430,6 @@ export class InstallationAccessService extends Context.Service<
     );
 }
 
-const notAdmitted = () => new IdentityAdmissionDenied({
-  message: "This person has not been admitted to the Artifact Server.",
-});
-
 function makeInstallationAccessService(
   dependencies: InstallationAccessDependencies,
 ): InstallationAccessOperations {
@@ -393,6 +444,96 @@ function makeInstallationAccessService(
     : new AuthenticationCache<Principal>(cachePolicy);
   const cacheKey = (digest: string): string =>
     `${dependencies.installationId}:${digest}`;
+  // Session entries are keyed by token digest, not member, so the rare
+  // membership mutations clear the whole cache instead of indexing it.
+  const clearAuthenticationCaches = (): void => {
+    sessionCache?.clear();
+    apiKeyCache?.clear();
+  };
+  const groupRolePolicy = dependencies.groupRolePolicy ?? null;
+  const membershipSource: MembershipSource = groupRolePolicy === null
+    ? membershipSources.administrators
+    : membershipSources.issuerGroups;
+  const protectedOwnerEmail = dependencies.protectBootstrapAdministrator
+    ? normalizeMemberEmail(dependencies.bootstrapAdministratorEmail)
+    : null;
+  const isProtectedOwner = (member: InstallationMember): boolean =>
+    protectedOwnerEmail !== null && member.email === protectedOwnerEmail;
+
+  /** Refuse a manual membership decision that the issuer's groups own. */
+  const refuseWhileGroupsDecide = (
+    decision: string,
+  ): Effect.Effect<void, IdentityConflict> =>
+    groupRolePolicy === null
+      ? Effect.void
+      : Effect.fail(new IdentityConflict({
+        message:
+          `${decision} follows the identity provider's groups on this installation.`,
+      }));
+
+  /**
+   * Give one active member the role its groups grant. The last active
+   * administrator and the local-owner administrator keep their role, so a
+   * refused demotion leaves the member unchanged.
+   */
+  const applyGroupMemberRole = Effect.fn(
+    "InstallationAccessService.applyGroupMemberRole",
+  )(function*(member: InstallationMember, role: MembershipRole, now: string) {
+    if (member.role === role || isProtectedOwner(member)) {
+      return {changed: false, member};
+    }
+    return yield* dependencies.repository.updateMemberRole(
+      dependencies.installationId,
+      member.id,
+      role,
+      now,
+    ).pipe(
+      Effect.map((changed) => ({changed: true, member: changed})),
+      Effect.catchTag("IdentityConflict", () =>
+        Effect.succeed({changed: false, member})),
+    );
+  });
+
+  /**
+   * Deactivate one member no configured group admits. Answers false when the
+   * last-administrator or local-owner rule keeps the member active.
+   */
+  const removeGroupMember = Effect.fn(
+    "InstallationAccessService.removeGroupMember",
+  )(function*(member: InstallationMember, now: string) {
+    if (isProtectedOwner(member)) return false;
+    return yield* dependencies.repository.deactivateMember(
+      dependencies.installationId,
+      member.id,
+      now,
+    ).pipe(
+      Effect.as(true),
+      Effect.catchTag("IdentityConflict", () => Effect.succeed(false)),
+    );
+  });
+
+  /**
+   * Restore a deactivated member with the role its groups grant. The role
+   * changes first, while the member is inactive and so outside the count the
+   * last-administrator rule protects.
+   */
+  const restoreGroupMember = Effect.fn(
+    "InstallationAccessService.restoreGroupMember",
+  )(function*(member: InstallationMember, role: MembershipRole, now: string) {
+    if (member.role !== role) {
+      yield* dependencies.repository.updateMemberRole(
+        dependencies.installationId,
+        member.id,
+        role,
+        now,
+      );
+    }
+    return yield* dependencies.repository.activateMember(
+      dependencies.installationId,
+      member.id,
+      now,
+    );
+  });
 
   const issueSession = Effect.fn(
     "InstallationAccessService.issueSession",
@@ -501,59 +642,155 @@ function makeInstallationAccessService(
   const completeExternalIdentity = Effect.fn(
     "InstallationAccessService.completeExternalIdentity",
   )(function*(identity: ExternalIdentity) {
-    const member = yield* resolveExternalMember(identity);
+    const member = yield* resolveExternalMember(identity, true);
     return yield* issueSession(member);
   });
 
-  const autoAdmitMember = Effect.fn(
-    "InstallationAccessService.autoAdmitMember",
-  )(function*(email: string, displayName: string) {
-    // Any existing record here is inactive; an admin deactivation must stick.
-    const existing = yield* dependencies.repository.findMemberByEmail(
+  /**
+   * Make one signing-in person's membership match the role their reported
+   * groups grant: admit or restore them, change their role, or deactivate them
+   * and refuse admission. A sign-in that reports no groups claim carries no
+   * group information, so an active member keeps their role and status and
+   * anyone else is refused.
+   */
+  const applyGroupRole = Effect.fn(
+    "InstallationAccessService.applyGroupRole",
+  )(function*(
+    policy: GroupRolePolicy,
+    identity: ExternalIdentity,
+    email: string,
+    active: InstallationMember | null,
+  ) {
+    if (identity.groups === null) {
+      if (active !== null) return active;
+      return yield* Effect.fail(new IdentityAdmissionDenied({
+        message:
+          "The login provider did not report this person's groups, so they cannot be admitted.",
+      }));
+    }
+    const role = groupMembershipRole(policy, identity.groups);
+    const now = dependencies.clock.now().toISOString();
+    if (role === null) {
+      if (active !== null) {
+        if (!(yield* removeGroupMember(active, now))) return active;
+        clearAuthenticationCaches();
+      }
+      return yield* Effect.fail(new IdentityAdmissionDenied({
+        message: "This person is not in a group admitted to the Artifact Server.",
+      }));
+    }
+    if (active !== null) {
+      const applied = yield* applyGroupMemberRole(active, role, now);
+      if (applied.changed) clearAuthenticationCaches();
+      return applied.member;
+    }
+    // Admitting or restoring someone needs the provider to have asserted the
+    // address verified, as automatic admission does (decision 0033).
+    if (!identity.emailVerifiedAsserted) {
+      return yield* Effect.fail(new IdentityAdmissionDenied({
+        message:
+          "The login provider did not assert this person's email address as verified, so they cannot be admitted.",
+      }));
+    }
+    // A member deactivated earlier keeps its email, so restore that member
+    // rather than admitting a second one under the same address.
+    const members = yield* dependencies.repository.listMembers(
       dependencies.installationId,
-      email,
     );
-    if (existing !== null) {
-      return yield* Effect.fail(notAdmitted());
+    const previous = members.find((candidate) => candidate.email === email);
+    if (previous !== undefined) {
+      const restored = yield* restoreGroupMember(previous, role, now);
+      clearAuthenticationCaches();
+      return restored;
     }
     return yield* dependencies.repository.admitMember({
-      createdAt: dependencies.clock.now().toISOString(),
-      displayName,
+      createdAt: now,
+      displayName: identity.displayName,
       email,
       id: dependencies.ids.memberId(),
       installationId: dependencies.installationId,
-      role: membershipRoles.member,
-    }).pipe(
-      // Unique-email race: a concurrent login admitted this email first.
-      Effect.catchTag("IdentityConflict", () =>
-        dependencies.repository.findActiveMemberByEmail(
-          dependencies.installationId,
-          email,
-        ).pipe(Effect.flatMap((winner) =>
-          winner === null ? Effect.fail(notAdmitted()) : Effect.succeed(winner)
-        ))),
+      role,
+    });
+  }, Effect.catchTag("IdentityNotFound", () =>
+    Effect.fail(new IdentityConflict({
+      message: "The member changed while its groups were applied.",
+    }))));
+
+  /**
+   * Resolve one external identity under issuer group roles. The groups alone
+   * decide admission, so automatic admission never applies here (decision
+   * 0034). A steady-state sign-in or MCP call writes nothing: the role and
+   * status change only when the groups differ, and the subject binding is
+   * written only when it does not already name this member.
+   */
+  const resolveGroupMember = Effect.fn(
+    "InstallationAccessService.resolveGroupMember",
+  )(function*(
+    policy: GroupRolePolicy,
+    identity: ExternalIdentity,
+    email: string,
+  ) {
+    const bound = yield* dependencies.repository.findActiveMemberByExternalIdentity(
+      dependencies.installationId,
+      identity.provider,
+      identity.subject,
     );
+    const active = bound ?? (yield* dependencies.repository.findActiveMemberByEmail(
+      dependencies.installationId,
+      email,
+    ));
+    const member = yield* applyGroupRole(policy, identity, email, active);
+    if (bound?.id !== member.id) {
+      yield* dependencies.repository.bindExternalIdentity({
+        boundAt: dependencies.clock.now().toISOString(),
+        email,
+        memberId: member.id,
+        provider: identity.provider,
+        subject: identity.subject,
+      });
+    }
+    return member;
   });
 
   const resolveExternalMember = Effect.fn(
     "InstallationAccessService.resolveExternalMember",
-  )(function*(identity: ExternalIdentity) {
+  )(function*(identity: ExternalIdentity, browserLogin = false) {
     if (!identity.emailVerified) {
       return yield* Effect.fail(new IdentityAdmissionDenied({
         message: "The login provider did not verify the email address.",
       }));
     }
     const email = yield* normalizeEmail(identity.email);
-    let member = yield* dependencies.repository.findActiveMemberByExternalIdentity(
-      dependencies.installationId,
-      identity.provider,
-      identity.subject,
-    );
+    if (groupRolePolicy !== null) {
+      return yield* resolveGroupMember(groupRolePolicy, identity, email);
+    }
+    const policy = browserLogin &&
+        dependencies.externalIdentityAdmissionPolicy?.provider === identity.provider
+      ? dependencies.externalIdentityAdmissionPolicy
+      : null;
+    let member = yield* policy === null
+      ? dependencies.repository.findActiveMemberByExternalIdentity(
+        dependencies.installationId, identity.provider, identity.subject,
+      )
+      : dependencies.repository.findMemberByExternalIdentity(
+        dependencies.installationId, identity.provider, identity.subject,
+      );
+    if (member !== null && member.status !== memberStatuses.active) {
+      return yield* Effect.fail(new IdentityAdmissionDenied({
+        message: "This person has not been admitted to the Artifact Server.",
+      }));
+    }
+    // Fork: an existing subject binding needs no rewrite, so per-request
+    // trusted browser identity checks stay read-only.
     if (member !== null) return member;
-    member = yield* dependencies.repository.findActiveMemberByEmail(
-      dependencies.installationId,
-      email,
-    );
+    member = yield* policy === null
+      ? dependencies.repository.findActiveMemberByEmail(dependencies.installationId, email)
+      : dependencies.repository.findMemberByEmail(dependencies.installationId, email);
+    if (member !== null && member.status !== memberStatuses.active) {
+      return yield* Effect.fail(new IdentityAdmissionDenied({
+        message: "This person has not been admitted to the Artifact Server.",
+      }));
+    }
     if (member === null) {
       const hasMembers = yield* dependencies.repository.hasMembers(
         dependencies.installationId,
@@ -561,22 +798,36 @@ function makeInstallationAccessService(
       const bootstrapAdministratorEmail = yield* normalizeEmail(
         dependencies.bootstrapAdministratorEmail,
       );
-      const isBootstrapAdmin = !hasMembers &&
-        email === bootstrapAdministratorEmail;
-      if (isBootstrapAdmin) {
-        member = yield* dependencies.repository.admitMember({
-          createdAt: dependencies.clock.now().toISOString(),
-          displayName: identity.displayName,
-          email,
-          id: dependencies.ids.memberId(),
-          installationId: dependencies.installationId,
-          role: membershipRoles.administrator,
-        });
-      } else if (dependencies.autoAdmitExternalMembers) {
-        member = yield* autoAdmitMember(email, identity.displayName);
-      } else {
-        return yield* Effect.fail(notAdmitted());
+      const bootstrap = !hasMembers && email === bootstrapAdministratorEmail;
+      const automatic = hasMembers && policy !== null &&
+        admitsAutomatically(policy, identity, email);
+      if (!bootstrap && !automatic) {
+        return yield* Effect.fail(new IdentityAdmissionDenied({
+          message: "This person has not been admitted to the Artifact Server.",
+        }));
       }
+      const admission = dependencies.repository.admitMember({
+        createdAt: dependencies.clock.now().toISOString(),
+        displayName: identity.displayName,
+        email,
+        id: dependencies.ids.memberId(),
+        installationId: dependencies.installationId,
+        role: bootstrap ? membershipRoles.administrator : membershipRoles.member,
+      });
+      member = yield* bootstrap || policy === null ? admission : admission.pipe(
+        Effect.catchTag("IdentityConflict", (conflict) => Effect.gen(function*() {
+          const admitted = yield* dependencies.repository.findMemberByEmail(
+            dependencies.installationId, email,
+          );
+          if (admitted === null) return yield* Effect.fail(conflict);
+          if (admitted.status !== memberStatuses.active) {
+            return yield* Effect.fail(new IdentityAdmissionDenied({
+              message: "This person has not been admitted to the Artifact Server.",
+            }));
+          }
+          return admitted;
+        })),
+      );
     }
     yield* dependencies.repository.bindExternalIdentity({
       boundAt: dependencies.clock.now().toISOString(),
@@ -597,6 +848,7 @@ function makeInstallationAccessService(
   const authenticateExternalSubject = Effect.fn(
     "InstallationAccessService.authenticateExternalSubject",
   )(function*(provider: string, subject: string) {
+    if (groupRolePolicy !== null) return null;
     const member = yield* dependencies.repository.findActiveMemberByExternalIdentity(
       dependencies.installationId,
       provider,
@@ -687,6 +939,7 @@ function makeInstallationAccessService(
     "InstallationAccessService.admitMember",
   )(function*(command: AdmitMemberCommand) {
     yield* requireAdministrator(command.principal, dependencies.installationId);
+    yield* refuseWhileGroupsDecide("Admission");
     const displayName = yield* requireText(command.displayName, "display name");
     const email = yield* normalizeEmail(command.email);
     return yield* dependencies.repository.admitMember({
@@ -753,6 +1006,7 @@ function makeInstallationAccessService(
     "InstallationAccessService.activateMember",
   )(function*(principal: Principal, memberId: string) {
     yield* requireAdministrator(principal, dependencies.installationId);
+    yield* refuseWhileGroupsDecide("Reactivation");
     const member = yield* dependencies.repository.activateMember(
       dependencies.installationId,
       memberId,
@@ -786,6 +1040,7 @@ function makeInstallationAccessService(
     "InstallationAccessService.updateMemberRole",
   )(function*(principal: Principal, memberId: string, role: MembershipRole) {
     yield* requireAdministrator(principal, dependencies.installationId);
+    yield* refuseWhileGroupsDecide("A member's role");
     if (principal.id === memberId) {
       return yield* Effect.fail(new IdentityConflict({
         message: "An administrator cannot change their own role.",
@@ -968,6 +1223,102 @@ function makeInstallationAccessService(
     sessionCache?.evict(cacheKey(tokenDigest));
   });
 
+  const reconcileDirectoryMembers = Effect.fn(
+    "InstallationAccessService.reconcileDirectoryMembers",
+  )(function*(entries: readonly DirectoryMemberEntry[]) {
+    if (groupRolePolicy === null) {
+      return yield* Effect.fail(new IdentityConflict({
+        message: "Directory sync requires issuer group roles.",
+      }));
+    }
+    if (entries.length === 0) {
+      return yield* Effect.fail(new IdentityConflict({
+        message: "Directory sync refuses an empty directory.",
+      }));
+    }
+    const desired = new Map<string, DirectoryMemberEntry>();
+    for (const entry of entries) {
+      if (normalizeMemberEmail(entry.email) !== entry.email) {
+        return yield* Effect.fail(new IdentityConflict({
+          message: "Directory entries must carry normalized email addresses.",
+        }));
+      }
+      desired.set(entry.email, entry);
+    }
+    const now = dependencies.clock.now().toISOString();
+    const members = yield* dependencies.repository.listMembers(
+      dependencies.installationId,
+    );
+    const byEmail = new Map(members.map((member) => [member.email, member]));
+    let admitted = 0;
+    let deactivated = 0;
+    let reactivated = 0;
+    let retained = 0;
+    let roleChanged = 0;
+    let unchanged = 0;
+    const demotions: InstallationMember[] = [];
+    // Admissions, restorations, and promotions run first, so a new
+    // administrator exists before anyone the last-administrator rule
+    // protects is demoted or removed.
+    for (const entry of [...desired.values()].toSorted((left, right) =>
+      left.email.localeCompare(right.email)
+    )) {
+      const member = byEmail.get(entry.email);
+      if (member === undefined) {
+        yield* dependencies.repository.admitMember({
+          createdAt: now,
+          displayName: entry.displayName,
+          email: entry.email,
+          id: dependencies.ids.memberId(),
+          installationId: dependencies.installationId,
+          role: entry.role,
+        });
+        admitted += 1;
+      } else if (member.status !== memberStatuses.active) {
+        yield* restoreGroupMember(member, entry.role, now);
+        reactivated += 1;
+      } else if (member.role === entry.role) {
+        unchanged += 1;
+      } else if (entry.role === membershipRoles.administrator) {
+        yield* applyGroupMemberRole(member, entry.role, now);
+        roleChanged += 1;
+      } else {
+        demotions.push(member);
+      }
+    }
+    for (const member of demotions) {
+      const applied = yield* applyGroupMemberRole(
+        member,
+        membershipRoles.member,
+        now,
+      );
+      if (applied.changed) roleChanged += 1;
+      else retained += 1;
+    }
+    for (const member of members) {
+      if (member.status !== memberStatuses.active || desired.has(member.email)) {
+        continue;
+      }
+      if (yield* removeGroupMember(member, now)) deactivated += 1;
+      else retained += 1;
+    }
+    if (admitted + deactivated + reactivated + roleChanged > 0) {
+      clearAuthenticationCaches();
+    }
+    const reconciliation: DirectoryReconciliation = {
+      admitted,
+      deactivated,
+      reactivated,
+      retained,
+      roleChanged,
+      unchanged,
+    };
+    return reconciliation;
+  }, Effect.catchTag("IdentityNotFound", () =>
+    Effect.fail(new IdentityConflict({
+      message: "A member changed while the directory was applied.",
+    }))));
+
   return InstallationAccessService.of({
     admitMember,
     authenticateExternalIdentity,
@@ -985,6 +1336,8 @@ function makeInstallationAccessService(
     listApiKeys,
     listMembers,
     loginWithLocalBrowserToken,
+    membershipSource,
+    reconcileDirectoryMembers,
     revokeApiKey,
     revokeSession,
     rotateApiKey,
@@ -1033,13 +1386,36 @@ function invalidApiKey(): Effect.Effect<never, AuthenticationRequired> {
   }));
 }
 
+/** The stored form of one member email, or null when it is not an address. */
+export function normalizeMemberEmail(value: string): string | null {
+  const normalized = value.trim().toLocaleLowerCase("en-US");
+  return normalized.length < 3 || normalized.length > 320 ||
+      !normalized.includes("@")
+    ? null
+    : normalized;
+}
+
+/**
+ * Decide whether an opt-in policy admits an unknown browser identity. The
+ * provider must have asserted the email verified, and a nonempty domain list
+ * must contain the exact domain after the last `@`. The caller admits only
+ * with the member role.
+ */
+function admitsAutomatically(
+  policy: ExternalIdentityAdmissionPolicy,
+  identity: ExternalIdentity,
+  normalizedEmail: string,
+): boolean {
+  if (!identity.emailVerifiedAsserted) return false;
+  if (policy.allowedEmailDomains.length === 0) return true;
+  const domain = normalizedEmail.slice(normalizedEmail.lastIndexOf("@") + 1);
+  return policy.allowedEmailDomains.includes(domain);
+}
+
 const normalizeEmail = Effect.fn("InstallationAccessService.normalizeEmail")(
   function*(value: string): Effect.fn.Return<string, IdentityConflict> {
-    const normalized = value.trim().toLocaleLowerCase("en-US");
-    if (
-      normalized.length < 3 || normalized.length > 320 ||
-      !normalized.includes("@")
-    ) {
+    const normalized = normalizeMemberEmail(value);
+    if (normalized === null) {
       return yield* new IdentityConflict({
         message: "A valid email address is required.",
       });

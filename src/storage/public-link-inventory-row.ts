@@ -3,12 +3,14 @@ import {z} from "zod";
 import type {PublicLinkInventoryPage} from "../application/public-link-administration.js";
 import {
   accessSettings,
+  reviewModes,
   routingModes,
   type ArtifactRecord,
 } from "../core/model.js";
 
 /** Validates the joined row shape used by public-link inventory queries. */
 export const publicLinkInventoryRowSchema = z.object({
+  reviewMode: z.enum([reviewModes.annotate, reviewModes.interact]),
   accessSetting: z.enum([
     accessSettings.accountRequired,
     accessSettings.publicLink,
@@ -22,6 +24,7 @@ export const publicLinkInventoryRowSchema = z.object({
   entryPath: z.string(),
   installationId: z.string(),
   manifestDigest: z.string(),
+  ownerPrincipalId: z.string().nullable(),
   projectArchivedAt: z.string().nullable(),
   projectCreatedAt: z.string(),
   projectId: z.string(),

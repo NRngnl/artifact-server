@@ -1,6 +1,7 @@
 import type {JWTPayload} from "jose";
 import {z} from "zod";
 
+import type {ExternalIdentityAdmissionPolicy} from "../../../src/core/installation-identity.js";
 import type {TrustedBrowserLogin} from "../../../src/http/trusted-browser-login.js";
 import {accessJwtGuardConfig} from "./access-jwt-guard.js";
 
@@ -55,10 +56,46 @@ export function accessBrowserLogin(
         displayName: claims.name?.trim() || claims.email.split("@")[0] || claims.email,
         email: claims.email,
         emailVerified: true,
+        // Access only issues assertions after its IdP verified the address.
+        emailVerifiedAsserted: true,
+        groups: null,
         provider: `cloudflare-access:${teamDomain}`,
         subject: claims.sub,
       };
     },
     logoutUrl: `${teamDomain}/cdn-cgi/access/logout`,
+  };
+}
+
+/**
+ * Opt-in automatic admission for Access login, using upstream's admission
+ * policy keyed to the Access provider. OIDC uses upstream's own
+ * `ARTIFACT_SERVER_OIDC_AUTO_ADMIT`, so this flag is refused without Access login.
+ */
+export function accessAdmissionPolicy(environment: {
+  readonly ARTIFACT_SERVER_AUTO_ADMIT_OIDC_MEMBERS?: string;
+  readonly ARTIFACT_SERVER_CF_ACCESS_LOGIN?: string;
+  readonly ARTIFACT_SERVER_CF_ACCESS_TEAM_DOMAIN?: string;
+  readonly ARTIFACT_SERVER_CF_ACCESS_AUDIENCES?: string;
+}): ExternalIdentityAdmissionPolicy | null {
+  const value = environment.ARTIFACT_SERVER_AUTO_ADMIT_OIDC_MEMBERS ?? "false";
+  if (value !== "true" && value !== "false") {
+    throw new Error("ARTIFACT_SERVER_AUTO_ADMIT_OIDC_MEMBERS must be exactly true or false.");
+  }
+  if (value === "false") return null;
+  const config = environment.ARTIFACT_SERVER_CF_ACCESS_LOGIN === "true"
+    ? accessJwtGuardConfig(
+      environment.ARTIFACT_SERVER_CF_ACCESS_TEAM_DOMAIN,
+      environment.ARTIFACT_SERVER_CF_ACCESS_AUDIENCES,
+    )
+    : null;
+  if (config === null) {
+    throw new Error(
+      "ARTIFACT_SERVER_AUTO_ADMIT_OIDC_MEMBERS requires Access login; use ARTIFACT_SERVER_OIDC_AUTO_ADMIT for OIDC.",
+    );
+  }
+  return {
+    allowedEmailDomains: [],
+    provider: `cloudflare-access:${config.teamDomain.replace(/\/+$/u, "")}`,
   };
 }

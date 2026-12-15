@@ -34,6 +34,12 @@ const email = Schema.String.check(
   Schema.isPattern(/^[^\s@]+@[^\s@]+\.[^\s@]+$/u),
   Schema.isMaxLength(320),
 );
+const emailDomain = Schema.String.check(
+  Schema.isMaxLength(253),
+  Schema.isPattern(
+    /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$/u,
+  ),
+);
 const installationName = Schema.String.check(
   Schema.isPattern(/^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/u),
 );
@@ -219,6 +225,8 @@ export const CloudflareCloudDeploymentInput = Schema.Struct({
   cloudflareAccountId: identifier,
   cloudflareArtifactsNamespace: Schema.optionalKey(cloudflareArtifactsNamespace),
   compatibilityDate,
+  oidcAllowedEmailDomains: Schema.optionalKey(Schema.Array(emailDomain)),
+  oidcAutoAdmit: Schema.optionalKey(Schema.Boolean),
   oidcClientId: Schema.optionalKey(identifier),
   oidcClientSecretRef: Schema.optionalKey(providerResourceIdentifier),
   oidcIssuer: Schema.optionalKey(httpsUrl),
@@ -313,6 +321,8 @@ export const CloudDeploymentInput = uncheckedCloudDeploymentInput.check(
         });
       }
       const oidcPresence = [
+        input.oidcAllowedEmailDomains,
+        input.oidcAutoAdmit,
         input.oidcClientId,
         input.oidcClientSecretRef,
         input.oidcIssuer,
@@ -325,7 +335,7 @@ export const CloudDeploymentInput = uncheckedCloudDeploymentInput.check(
       ) {
         issues.push({
           issue:
-            "OIDC issuer and client must be configured together; secret reference and scopes are optional",
+            "OIDC issuer and client must be configured together; secret reference, scopes, and automatic admission are optional",
           path: ["oidcClientId"],
         });
       }
@@ -346,9 +356,9 @@ export const CloudDeploymentInput = uncheckedCloudDeploymentInput.check(
           issues.push({issue: "Access login requires team domain, audiences, and an app audience included in audiences", path: ["accessAppAudience"]});
         }
       }
-      if (input.autoAdmitOidcMembers === true && input.oidcClientId === undefined && input.accessLogin !== true) {
+      if (input.autoAdmitOidcMembers === true && input.accessLogin !== true) {
         issues.push({
-          issue: "autoAdmitOidcMembers requires OIDC or Access browser login",
+          issue: "autoAdmitOidcMembers requires Access browser login; use oidcAutoAdmit for OIDC",
           path: ["autoAdmitOidcMembers"],
         });
       }

@@ -2,9 +2,19 @@ import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig, type Plugin, type ProxyOptions } from "vite";
 
+import {diagramSandboxPlugin} from "./diagram-sandbox-plugin.ts";
+
 export default defineConfig({
   build: {
     emptyOutDir: true,
+    // WebKit can reuse a failed module preload even after a full reload.
+    // Let import() fetch Settings itself. Keep its CSS and shared dependencies.
+    modulePreload: {
+      resolveDependencies: (file, dependencies, {hostType}) =>
+        hostType === "js" && file.startsWith("assets/review-settings-")
+          ? dependencies.filter((dependency) => dependency !== file)
+          : dependencies,
+    },
     outDir: "../../dist/web",
     rollupOptions: {
       // Review is the only trusted application. The isolated frame remains a
@@ -16,7 +26,7 @@ export default defineConfig({
       },
     },
   },
-  plugins: [react(), tailwindcss(), documentRoutes()],
+  plugins: [react(), tailwindcss(), documentRoutes(), diagramSandboxPlugin()],
   resolve: {
     alias: {
       "@": new URL("./src", import.meta.url).pathname,

@@ -100,15 +100,30 @@ describe("shared cloud deployment contract", () => {
       accessSyncApiTokenSecretRef:
         "cloudflare-secrets-store://artifact-server-access-sync-token",
       accessSyncPolicyId: "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0",
+      accessAppAudience: "abc123def456",
+      accessLogin: true,
       accessTeamDomain: "https://team.cloudflareaccess.com",
       autoAdmitOidcMembers: true,
-      oidcClientId: "artifact-server-cloudflare",
-      oidcIssuer:
-        "https://team.cloudflareaccess.com/cdn-cgi/access/sso/oidc/client-id",
     };
     await expect(Effect.runPromise(parseCloudDeploymentInput(
       cloudflareInput(access),
     ))).resolves.toMatchObject(access);
+  });
+
+  test("AUTH-037: accepts Cloudflare OIDC automatic admission with exact domains", async () => {
+    const parsed = await Effect.runPromise(parseCloudDeploymentInput(
+      cloudflareInput({
+        oidcAllowedEmailDomains: ["example.com", "Example.org"],
+        oidcAutoAdmit: true,
+        oidcClientId: "artifact-server-public-client",
+        oidcIssuer: "https://identity.example.com",
+      }),
+    ));
+
+    expect(parsed).toMatchObject({
+      oidcAllowedEmailDomains: ["example.com", "Example.org"],
+      oidcAutoAdmit: true,
+    });
   });
 
   test.each([
@@ -142,6 +157,20 @@ describe("shared cloud deployment contract", () => {
     })],
     ["incomplete Cloudflare OIDC configuration", cloudflareInput({
       oidcScopes: "openid email profile",
+    })],
+    ["Cloudflare automatic admission without an OIDC issuer", cloudflareInput({
+      oidcAutoAdmit: true,
+    })],
+    ["Cloudflare wildcard admission domain", cloudflareInput({
+      oidcAllowedEmailDomains: ["*.example.com"],
+      oidcAutoAdmit: true,
+      oidcClientId: "artifact-server-public-client",
+      oidcIssuer: "https://identity.example.com",
+    })],
+    ["Cloudflare automatic admission as a string", cloudflareInput({
+      oidcAutoAdmit: "true",
+      oidcClientId: "artifact-server-public-client",
+      oidcIssuer: "https://identity.example.com",
     })],
     ["Cloudflare OIDC configured beside WorkOS", cloudflareInput({
       oidcClientId: "artifact-server-cloudflare",
@@ -179,7 +208,12 @@ describe("shared cloud deployment contract", () => {
       compatibilityDate: "2026-02-31",
     })],
     ["non-global Cloudflare region", cloudflareInput({region: "us-west-2"})],
-    ["auto-admission without OIDC", cloudflareInput({autoAdmitOidcMembers: true})],
+    ["auto-admission without Access login", cloudflareInput({autoAdmitOidcMembers: true})],
+    ["fork auto-admission with OIDC", cloudflareInput({
+      autoAdmitOidcMembers: true,
+      oidcClientId: "artifact-server-cloudflare",
+      oidcIssuer: "https://identity.example.com",
+    })],
     ["Access sync policy without its token reference", cloudflareInput({
       accessSyncPolicyId: "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0",
     })],

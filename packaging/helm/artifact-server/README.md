@@ -135,6 +135,36 @@ the chart mounts it as a file. `identity.oidcScopes` overrides the default
 `openid email profile`. The chart rejects a partial OIDC configuration, and an
 OIDC client secret or scope list without an issuer and client.
 
+Browser login requires an active membership by default. To let the configured
+issuer admit new people as members on their first browser login, enable
+`identity.oidcAutoAdmit` (default `false`). Automatic admission needs an ID token
+whose `email_verified` claim is exactly `true`. Leave
+`identity.oidcAllowedEmailDomains` at its default empty list to admit every person
+the issuer signs in, or list exact email domains for new members:
+
+```yaml
+identity:
+  oidcIssuer: https://idp.example.com/realms/main
+  oidcClientId: artifact-server
+  oidcAutoAdmit: true
+  oidcAllowedEmailDomains:
+    - example.com
+    - example.org
+```
+
+Domains are matched case-insensitively against the complete email domain; wildcards
+and implicit subdomain matches are unsupported. The chart rejects enabled
+automatic admission or a nonempty domain list without an OIDC issuer and client.
+The rendered variables are `ARTIFACT_SERVER_OIDC_AUTO_ADMIT` and
+`ARTIFACT_SERVER_OIDC_ALLOWED_EMAIL_DOMAINS`.
+
+The bootstrap administrator must sign in first. Automatic admission grants only
+the member role and never reactivates a deactivated member. Existing members keep
+their roles and may sign in from outside the domain list. Only OIDC browser login
+admits automatically; MCP bearer tokens and WorkOS keep explicit admission.
+Microsoft Entra ID does not send `email_verified` by default, so on Entra nobody
+is admitted automatically. See `docs/deployment.md` for the full rule.
+
 The same issuer also protects the MCP endpoint: agents may present an end-user
 access token instead of an API key, and the server binds each call to the person
 who obtained it. Such a token must name `configuration.applicationOrigin`
@@ -148,6 +178,60 @@ from `sub` to a stable identifier such as `oid` or `uid`; mutable claims such as
 `email` or `upn` fail startup. `identity.oidcMcpAudience` requires an MCP API
 scope in `identity.oidcMcpScopes`. Microsoft Entra ID uses all three; see the
 deployment guide.
+
+Access can also follow the issuer's groups instead of manual admission. Set
+`identity.oidcMemberGroups`, `identity.oidcAdministratorGroups`, or both to
+lists of exact group names, and `identity.oidcGroupsClaim` when the claim is not
+called `groups`:
+
+```yaml
+identity:
+  oidcClientId: artifact-server
+  oidcIssuer: https://idp.example.com/realms/main
+  oidcMemberGroups: [artifact-users]
+  oidcAdministratorGroups: [artifact-admins]
+```
+
+Every sign-in and every MCP token then admits the person with the role their
+groups grant, changes that role when the groups change, and deactivates the
+member when no listed group remains. A token without the groups claim changes
+nothing, and the last active administrator is never demoted or deactivated.
+Settings then refuses manual admission, role changes, and reactivation. The
+values are unset by default, and the
+chart rejects them without an OIDC issuer and client, a claim name without a
+group list, and group names containing commas. See the deployment guide for the
+issuer side.
+
+With Keycloak, a directory sync can also admit group members before they ever
+sign in, and deactivate leavers without waiting for them to return. Set
+`identity.oidcDirectoryClientId` to a confidential client with service accounts
+on, and `secret.keys.oidcDirectoryClientSecret` to the Secret key holding its
+client secret. `identity.oidcDirectoryProvider` defaults to `keycloak`, the only
+provider. The chart then adds the `<release>-sync-directory` CronJob, which runs
+`maintenance sync-directory --once` on `directorySync.schedule` (every ten
+minutes by default) with `concurrencyPolicy: Forbid`, and counts one more
+Postgres connection against `configuration.postgresConnectionBudget`. Only that
+CronJob mounts the directory client secret and receives the directory settings.
+The chart rejects directory values without the OIDC issuer, client, and group
+lists, and a client ID without its secret key.
+
+```yaml
+identity:
+  oidcIssuer: https://idp.example.com/realms/main
+  oidcClientId: artifact-server
+  oidcMemberGroups: [artifact-users]
+  oidcAdministratorGroups: [artifact-admins]
+  oidcDirectoryClientId: artifact-server-directory
+secret:
+  keys:
+    oidcDirectoryClientSecret: oidc-directory-client-secret
+configuration:
+  postgresConnectionBudget: 23
+```
+
+Every pod sets `enableServiceLinks: false`. A release named `artifact-server`
+would otherwise receive `ARTIFACT_SERVER_PORT=tcp://...` from its own Service,
+which the server reads as its listening port.
 
 One installation has one browser-login provider. The chart rejects values that
 configure neither provider or configure WorkOS and OIDC together.

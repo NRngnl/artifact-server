@@ -15,10 +15,10 @@ The first release supports both a direct local owner and a private team on one s
 | What does it publish? | Finished HTML, CSS, JavaScript, images, fonts, and other files needed by a client-side site, or one ordinary file such as an image, PDF, audio recording, video, text file, or ZIP archive. |
 | What does a user or agent select? | One actual file or one finished directory. Public API and MCP arguments do not contain raw HTML, CSS, JavaScript, Markdown, or base64-wrapped file contents. The publishing client handles the upload details. |
 | What does it execute? | Only code that a browser can run. Artifact Server does not install packages, compile source code, run Node.js or Python for an artifact, connect an artifact to a database, execute server functions, or perform server-side rendering. |
-| How are files displayed? | Artifact Server sends the correct HTTP headers and lets the browser handle formats it already understands. The review interface may present an exact-version image or video through native browser elements, but the first release has no custom document renderer, media decoder, converter, thumbnail service, ZIP extractor, Markdown renderer, or syntax-highlighting interface. |
+| How are files displayed? | Artifact Server sends the correct HTTP headers and lets the browser handle formats it already understands. The review interface may present an exact-version image or video through native browser elements, and renders declared Markdown files in the browser with a formatted Preview, the original Source, highlighted fenced code, Mermaid diagrams, and review comments. The first release has no other custom document renderer, media decoder, converter, thumbnail service, ZIP extractor, or syntax-highlighting interface for standalone source files. |
 | How is work organized? | One installation represents one person, team, or company. It contains projects, and every artifact belongs to one project. A new installation creates a default project. There is no organization switcher or separate Artifact Store object. |
 | What is an artifact? | One published item in a project, with a stable ID, access setting, optional tags, current version, and immutable saved versions. |
-| Who can read it? | Exactly two settings: account required, or public link. On a standalone installation, account required means every person admitted to that one installation may read it. A public link opens only the current version; history and comparisons remain account-required. |
+| Who can read it? | Three settings: account required, public link, or restricted. On a standalone installation, account required means every person admitted to that one installation may read it. A public link opens only the current version; history and comparisons remain account-required. Restricted limits the artifact to its owner and the installation's administrators. |
 | Who can change it? | Every admitted human member of the installation. A service principal can perform only the actions granted to its API key. |
 | How do agents use it? | Through MCP, the CLI, or the normal HTTP API. They share the same product operations and permissions. The `artifact-server` Agent Skill routes artifact work to the CLI or MCP and loads separate server-operation instructions only for explicit administrator work. |
 | How does an agent hear about feedback? | A person sends one comment thread or every open thread on a version to a connected agent. Sending is consumptive: the sent annotations leave the normal views, and they come back only if the bundle cannot be delivered. Agents connect outward and poll for work; Artifact Server never calls out to an agent. |
@@ -36,7 +36,8 @@ Artifact Server accepts a complete directory of finished client-side files or on
 | Image | Let the browser display it. |
 | PDF | Let the browser display or download it. |
 | Audio or video | Let the browser play it and support byte-range requests. |
-| Text, Markdown, JSON, and source code | Send the correct text type. No custom renderer or syntax highlighting. |
+| Markdown | Send the correct text type and keep the original bytes. Review renders declared `text/markdown` files in the browser when opened, with Preview and Source views, highlighted code, Mermaid diagrams, and exact-version comments. Nothing is converted on the server. |
+| Text, JSON, and source code | Send the correct text type. No custom renderer or syntax highlighting. |
 | ZIP, office document, or unknown file | Download it. |
 
 The server supports `GET`, `HEAD`, byte ranges where applicable, a stable `ETag`, an explicit media type, `X-Content-Type-Options: nosniff`, and a safe `Content-Disposition`. It does not transcode, inspect, repair, or execute uploaded media and documents.
@@ -176,10 +177,13 @@ A separate registrable content domain is required for hosted and external-storag
 
 ## Access and mutation policy
 
-The two access settings control reading:
+The three access settings control reading:
 
-1. **Account required:** every admitted member of this standalone installation may read the artifact.
+1. **Account required:** every admitted member of this standalone installation may read the artifact. This is the default.
 2. **Public link:** no account is required. Anyone who can reach the server and has the link may read it.
+3. **Restricted:** only the artifact's owner, the person who created it, and the installation's administrators can find, read, or manage it. Other members and service principals see it nowhere, and every request answers exactly as for an artifact that does not exist. Only the owner or an administrator can switch an artifact to or from restricted. The switch ends other people's open content sessions at once, and every later content read re-checks who holds the session. A restricted artifact never has a public link and is never copied to Git history; restricting one that was copied deletes the copy. When an owner is deactivated the artifact stays restricted, and an administrator can hand it to another active member. See [decision 0035](decisions/0035-artifact-owner-and-restricted-access.md).
+
+The installation is the trust boundary for every artifact except a restricted one, whose boundary is its owner and the administrators. Every artifact read passes one application-layer visibility gate, so a surface added later cannot show a restricted artifact by default.
 
 A public link removes sign-in. It does not open a firewall, create a tunnel, or put a private server on the internet. An administrator can disable public links for the installation.
 
@@ -189,7 +193,7 @@ The public link opens only the artifact's current version. Version lists, compar
 
 An installation administrator has one **Public links** screen that lists every active public-link artifact across all projects with bounded cursor pagination. Each row identifies the project, artifact, current version and save time, and public URL. The administrator can make one row or a selection of at most 100 rows account-required. Selection controls distinguish the visible page from all pages loaded so far and claim installation-wide selection only after the final page is loaded. Each item uses the ordinary visibility operation with the current version observed by the administrator, its own idempotency key, and the normal action record. A stale or failed item does not prevent other items from succeeding; the interface reports each failure and can retry it with the required current-version refresh. Successful items stop authorizing new public origin requests, while the interface continues to state that downloaded or externally cached copies cannot be recalled.
 
-The mutation policy is separate from the two read settings:
+The mutation policy is separate from the read settings. A restricted artifact narrows every row below to its owner and administrators:
 
 | Action | Admitted human member | Scoped service principal |
 | --- | --- | --- |
@@ -372,6 +376,7 @@ artifact_create_upload
 artifact_commit_upload
 artifact_set_visibility
 artifact_set_tags
+artifact_set_review_mode
 artifact_version_list
 artifact_diff
 artifact_restore_version
@@ -571,7 +576,7 @@ These items can change implementation cost or hosting viability and must be reso
 - Custom PDF or office-document viewers.
 - Media conversion, adaptive streaming, thumbnails, or transcription.
 - ZIP extraction or archive browsing.
-- Markdown rendering or syntax-highlighting UI.
+- Server-side Markdown or document conversion, MDX execution, or syntax highlighting for standalone source files.
 - Image, PDF, audio, video, or archive comparison engines.
 - Review status, notifications, and workspace collaboration.
 - General-purpose source-code hosting.

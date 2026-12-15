@@ -20,7 +20,7 @@ Each remote deployment needs these boundaries:
 1. Configure one HTTPS application origin.
 2. Configure a separate wildcard content domain.
 3. Configure WorkOS or one generic OIDC provider.
-4. Admit team members through Artifact Server.
+4. Admit team members through Artifact Server, or enable OIDC automatic admission.
 5. Store service credentials outside source control.
 6. Back up the database and artifact files.
 7. Pin release deployments to an immutable image digest.
@@ -38,6 +38,50 @@ External-storage deployments use PostgreSQL and object storage. These deployment
 Local-owner access works only on an exact loopback origin. Do not use it for remote access.
 
 Remote deployments use WorkOS or a generic OIDC provider. Network access and application authorization remain separate controls.
+
+### Admit members through OIDC browser login
+
+By default, an administrator admits each person, and a successful
+identity-provider login without an active membership is refused. For an issuer
+that already controls who may sign in, such as Dex with a corporate connector or
+a Google Workspace domain, set `ARTIFACT_SERVER_OIDC_AUTO_ADMIT=true`. A person
+the issuer signs in is then admitted on their first browser login. The switch
+accepts exactly `true` or `false` and defaults to `false`.
+
+Automatic admission follows these rules:
+
+1. The ID token must carry `email_verified` as the JSON boolean `true`. An absent
+   claim or `false` gets the same refusal page as any unadmitted person. A string
+   such as `"true"` is a malformed token and fails the login.
+2. A new person always gets the member role. Automatic admission never grants
+   administrator. An administrator can change the role later.
+3. A deactivated member stays refused. Automatic admission never reactivates a
+   member, also when the issuer sends a changed email for the same subject.
+4. Existing members keep their role and sign in as before.
+5. The first sign-in on an empty installation is still the bootstrap
+   administrator (`ARTIFACT_SERVER_BOOTSTRAP_ADMIN_EMAIL`). Nobody is admitted
+   automatically before that person signs in.
+6. Only the configured OIDC browser login admits. WorkOS, local-owner login, and
+   MCP bearer tokens keep explicit admission. A person admitted through the
+   browser can then connect an MCP client.
+
+Google Workspace, Okta, Keycloak, and Dex send `email_verified`. Microsoft Entra
+ID does not send it by default, so on Entra nobody is admitted automatically;
+admit people explicitly.
+
+`ARTIFACT_SERVER_OIDC_ALLOWED_EMAIL_DOMAINS` optionally limits new members to a
+comma-separated list such as `example.com,example.org`. Leave it unset or empty
+to admit every person the issuer signs in. Each entry is an exact domain without
+wildcards. The server compares it, case-insensitively, with the whole domain after
+the last `@` in the email: `example.com` does not match `sub.example.com`,
+`evil-example.com`, or `example.com.attacker.test`. The list applies only to new
+automatic admissions. A member an administrator admitted can sign in from any
+domain.
+
+Both variables belong to the OIDC configuration family. They require a complete
+OIDC configuration, also when automatic admission is off. An invalid switch value
+or a malformed domain list fails startup. For Helm, use `identity.oidcAutoAdmit`
+and `identity.oidcAllowedEmailDomains`.
 
 ### Use a generic OIDC issuer for MCP
 
@@ -168,6 +212,171 @@ person. Set `ARTIFACT_SERVER_OIDC_MCP_SCOPES` to the custom scope the agents
 must request; without `scopes_supported`, some clients send no `scope`, and
 Okta refuses such a request unless the authorization server has a default
 scope.
+
+### Manage access with issuer groups
+
+By default an administrator admits each person by hand, and only the bootstrap
+administrator email signs in to an empty installation. A generic OIDC
+installation can instead take admission and roles from the issuer's group claim,
+so access is managed where people already are:
+
+| Setting | Helm value | Meaning |
+| --- | --- | --- |
+| `ARTIFACT_SERVER_OIDC_MEMBER_GROUPS` | `identity.oidcMemberGroups` | Groups whose people are admitted as members. |
+| `ARTIFACT_SERVER_OIDC_ADMINISTRATOR_GROUPS` | `identity.oidcAdministratorGroups` | Groups whose people are admitted as administrators. |
+| `ARTIFACT_SERVER_OIDC_GROUPS_CLAIM` | `identity.oidcGroupsClaim` | The claim that lists a person's groups. Defaults to `groups`. |
+
+The environment variables take comma-separated lists; the Helm values take YAML
+lists. Names are trimmed and compared exactly, including case. The policy is on
+when either list names a group, and both lists require the OIDC issuer and
+client. With none of these set, nothing changes.
+
+While the policy is on, every browser sign-in and every MCP access token is
+checked against it. The email must still be verified. Then:
+
+| The sign-in reports | An active member | Anyone else |
+| --- | --- | --- |
+| An administrator group | Is or becomes an administrator | Is admitted or restored as an administrator |
+| A member group, no administrator group | Is or becomes a member | Is admitted or restored as a member |
+| A groups claim with no configured group | Is deactivated and refused | Is refused |
+| No groups claim at all | Keeps their role and status | Is refused |
+
+Admitting or restoring someone also needs the provider to send
+`email_verified` exactly `true`. Group roles cannot be combined with
+`ARTIFACT_SERVER_OIDC_AUTO_ADMIT=true` or
+`ARTIFACT_SERVER_OIDC_ALLOWED_EMAIL_DOMAINS`; startup refuses the combination.
+
+Deactivation also ends the person's sessions and revokes their personal API
+keys. Someone deactivated this way returns as the same member when they rejoin
+a group. The bootstrap administrator email admits no one under the policy.
+
+A missing claim is not an empty list: a token without the claim tells the
+server nothing about groups, so it changes nothing. Make sure the claim reaches
+every token you want to change access.
+
+Two rules always win over the groups:
+
+- The last active administrator is never demoted or deactivated by groups.
+  They keep their role and can still sign in. Add someone else to the
+  administrator group, let them sign in once, and the next sign-in of the
+  former administrator applies their groups.
+- In local-owner mode, the local administrator never changes.
+
+The groups are the only source of admission, role, and reactivation. In
+**Settings → Members**, the page says so, and the server refuses admitting
+people, changing roles, and reactivating members (`409 IDENTITY_CONFLICT`).
+Renaming and deactivating still work. Deactivation cuts someone off at once,
+but if their groups still admit them, their next sign-in restores them; remove
+them from the groups to keep them out.
+
+An open browser session follows its member's current role, but the issuer is
+consulted only at sign-in and on MCP calls, so a group change reaches that
+session through the person's next sign-in or MCP call, or the next directory
+sync.
+
+The browser reads the claim from the ID token. MCP reads it from the access
+token, or from the userinfo response when the token carries no email and
+userinfo reports the claim. A claim that is present but is not a list of
+strings fails the sign-in as a provider error. Because MCP checks groups on
+every call, give the access token both the email and the groups claim; a lean
+token sends each call to userinfo.
+
+In Keycloak:
+
+1. Create the groups, for example `artifact-users` and `artifact-admins`, and
+   add people to them.
+2. In the client scope the Artifact Server client uses (the dedicated scope is
+   fine), add a mapper of type **Group Membership** with token claim name
+   `groups`, **Full group path** off, and **Add to ID token**,
+   **Add to access token**, and **Add to userinfo** on. With the full path on,
+   the claim says `/artifact-admins` and must be configured that way, and the
+   directory sync below cannot be used.
+3. Configure the server:
+
+   ```sh
+   ARTIFACT_SERVER_OIDC_MEMBER_GROUPS=artifact-users
+   ARTIFACT_SERVER_OIDC_ADMINISTRATOR_GROUPS=artifact-admins
+   ```
+
+`artifactserver config check` reports the active policy under
+`configuration.oidcGroupRoles`.
+
+### Sync members from a Keycloak directory
+
+Group roles act when someone signs in. To have members exist before their first
+sign-in, and to remove leavers without waiting for them to come back, also sync
+the Keycloak directory:
+
+```sh
+artifactserver maintenance sync-directory --once --mode external-storage
+```
+
+One pass reads every configured group completely, then makes the installation's
+human members match it:
+
+- each enabled user with a verified email in an administrator group becomes an
+  administrator, and in a member group a member;
+- missing people are admitted, deactivated ones are restored, and roles are
+  changed where they differ;
+- every other active member is deactivated, which ends their sessions and
+  revokes their personal API keys. Service API keys are not touched;
+- the last active administrator and the local-owner administrator are never
+  demoted or deactivated. The pass counts them as `retained`.
+
+The pass reads the whole directory before it writes anything, and it stops with
+a non-zero exit and changes nothing when:
+
+- a configured group does not exist or reports no members. A group that is
+  really empty must be removed from the configuration;
+- the token request or any admin request fails, times out, or redirects;
+- pages repeat members already read;
+- no enabled user with a verified email remains.
+
+Only an empty page ends a group's read, so a proxy that serves shorter pages
+cannot end it early. The sync never follows redirects, so its client secret
+reaches only the discovered token endpoint. A successful pass prints one JSON
+line:
+`{"groups":2,"directoryUsers":40,"admitted":1,"reactivated":0,"roleChanged":0,"deactivated":0,"retained":0,"unchanged":39,"skipped":0}`.
+Display names come from first and last name, else the username, else the email;
+an existing member keeps its display name. Synced members bind to their OIDC
+subject at their first sign-in, by verified email, exactly as other members do.
+
+| Setting | Helm value | Meaning |
+| --- | --- | --- |
+| `ARTIFACT_SERVER_OIDC_DIRECTORY_PROVIDER` | `identity.oidcDirectoryProvider` | `keycloak`, the only provider. The chart defaults it. |
+| `ARTIFACT_SERVER_OIDC_DIRECTORY_CLIENT_ID` | `identity.oidcDirectoryClientId` | The confidential client the sync authenticates as. |
+| `ARTIFACT_SERVER_OIDC_DIRECTORY_CLIENT_SECRET` or `_FILE` | `secret.keys.oidcDirectoryClientSecret` | Its client secret. |
+
+These settings require the group lists above, and the issuer must have the form
+`<base>/realms/<realm>`; the admin API is then `<base>/admin/realms/<realm>`.
+The sync obtains a token with the client-credentials grant at the issuer's
+discovered token endpoint.
+
+In Keycloak, create a separate client for the sync:
+
+1. Create an OpenID Connect client such as `artifact-server-directory` with
+   **Client authentication** on and **Service accounts roles** on. Turn off the
+   standard and direct-access flows; it never signs anyone in.
+2. Under **Service account roles**, assign only the `realm-management` client
+   roles `view-users` and `query-groups`.
+3. Store the client secret in the Kubernetes Secret and name its key in
+   `secret.keys.oidcDirectoryClientSecret`.
+
+The configured groups are looked up by exact name among top-level groups.
+
+The Helm chart enables the `<release>-sync-directory` CronJob as soon as
+`identity.oidcDirectoryClientId` is set. It runs every ten minutes by default
+(`directorySync.schedule`), never overlaps itself, and uses the same image,
+service account, security context, environment, and Secret mounts as the
+staging cleanup. Only this CronJob receives the directory client secret and
+the `ARTIFACT_SERVER_OIDC_DIRECTORY_*` settings; serving pods never do. It
+holds one Postgres connection while it runs, so raise
+`configuration.postgresConnectionBudget` by one. `config check` in the CronJob
+reports the directory under `configuration.oidcDirectory`.
+
+A pass writes to storage directly. A server replica may keep serving a cached
+session for up to its authentication cache lifetime after the pass deactivates
+that member.
 
 ## Back up the installation
 

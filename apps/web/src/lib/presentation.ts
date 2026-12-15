@@ -66,8 +66,11 @@ export function errorMessage(error: Error): string {
 }
 
 /** Converts an access-setting value into the product's visible term. */
-export function accessSettingLabel(value: "account_required" | "public_link"): string {
-  return value === "account_required" ? "Account required" : "Public link";
+export function accessSettingLabel(
+  value: "account_required" | "public_link" | "restricted",
+): string {
+  if (value === "restricted") return "Restricted";
+  return value === "account_required" ? "Members" : "Public link";
 }
 
 /** Converts one action kind into compact action-history text. */
@@ -81,6 +84,8 @@ export function actionLabel(value: ArtifactAction["action"]): string {
       return "Relinked source file";
     case "change_access":
       return "Changed access";
+    case "change_review_mode":
+      return "Changed review mode";
     case "change_tags":
       return "Replaced tags";
     case "comment_create":

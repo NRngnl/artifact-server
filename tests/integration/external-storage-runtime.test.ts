@@ -41,6 +41,7 @@ import type {GitHistoryProviderHealthProbe} from
   "../../src/git-history/git-history-provider-health.js";
 import {managedApiKeyCredentialPattern} from
   "../../src/core/installation-identity.js";
+import type {ExternalIdentityAdmissionPolicy} from "../../src/core/installation-identity.js";
 import {
   browserLoginKinds,
   privateTeamBrowserAccess,
@@ -52,6 +53,10 @@ import {
   startStubOidcProvider,
   type RunningStubOidcProvider,
 } from "../support/stub-oidc-provider.js";
+import {
+  keycloakUser,
+  startStubKeycloak,
+} from "../support/stub-keycloak-directory.js";
 
 const repositoryRoot = path.resolve(import.meta.dirname, "../..");
 const externalStorageCli = path.join(repositoryRoot, "dist/cli/main.js");
@@ -331,6 +336,106 @@ describe.sequential("external-storage Postgres and S3 runtime", () => {
     }
   });
 
+  test("ART-012: populated PostgreSQL schema upgrades artifacts and historical retries to annotate", async () => {
+    const identity = {apiToken: managedTestKey("postgres-review-upgrade"), installationId: "postgres-review-upgrade"};
+    let server = await startInProcessExternalStorageServer(environment, identity);
+    const content = "<h1>Pre-feature PostgreSQL artifact</h1>";
+    const upload = await stageExternalStorageFile(server.baseUrl, identity.apiToken, content);
+    const publicationInput = {target: {accessSetting: "public_link", kind: "new_artifact", name: "Older PostgreSQL artifact"}};
+    const publish = () => fetch(new URL(new URL(upload.commitUrl).pathname, server.baseUrl), {
+      body: JSON.stringify(publicationInput),
+      headers: mutationHeaders(identity.apiToken, "postgres-review-mode-upgrade"),
+      method: "POST",
+    });
+    const committed = await publish();
+    expect(committed.status).toBe(201);
+    const publication = publishResponseSchema.parse(await committed.json());
+    await server.stop();
+    const database = await PostgresDatabase.inspect({
+      applicationName: "artifact-server-review-mode-upgrade-test",
+      maxConnections: 1,
+      url: Redacted.make(environment.databaseUrl, {label: "test-database-url"}),
+    });
+    try {
+      await database.run(Effect.gen(function*() {
+        const sql = yield* SqlClient;
+        yield* sql.withTransaction(Effect.gen(function*() {
+          // Migration 14 (artifact owners) follows review mode, so roll it back first.
+          yield* sql.unsafe("DROP INDEX artifacts_project_owner_active_created");
+          yield* sql.unsafe("ALTER TABLE artifacts DROP COLUMN owner_principal_id, DROP COLUMN restricted");
+          yield* sql.unsafe("ALTER TABLE idempotency_records DROP COLUMN restricted");
+          yield* sql.unsafe("ALTER TABLE artifacts DROP COLUMN review_mode");
+          yield* sql.unsafe("ALTER TABLE idempotency_records DROP COLUMN review_mode");
+          yield* sql.unsafe(`ALTER TABLE idempotency_records
+            DROP CONSTRAINT idempotency_records_operation_check,
+            ADD CONSTRAINT idempotency_records_operation_check CHECK (operation IN (
+              'publish', 'restore', 'change_access', 'change_tags', 'delete'
+            ))`);
+          yield* sql.unsafe(`ALTER TABLE actions
+            DROP CONSTRAINT actions_action_check,
+            ADD CONSTRAINT actions_action_check CHECK (action IN (
+              'publish', 'restore', 'change_access', 'change_tags', 'delete',
+              'comment_create', 'comment_reply', 'comment_update', 'comment_resolve',
+              'comment_reopen', 'comment_delete'
+            ))`);
+          yield* sql.unsafe("DELETE FROM artifact_server_postgres_migrations WHERE migration_id >= 13");
+        }));
+      }));
+    } finally {await database.close();}
+    const applied = await runExternalCli(["migrate", "apply"], {
+      ARTIFACT_SERVER_DATABASE_URL: environment.databaseUrl,
+      ARTIFACT_SERVER_INSTALLATION_ID: identity.installationId,
+    });
+    expect(applied.exitCode).toBe(0);
+    server = await startInProcessExternalStorageServer(environment, identity);
+    const replay = await publish();
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toMatchObject({artifact: {reviewMode: "annotate"}, replayed: true, version: publication.version});
+    expect(await (await fetchContentThroughServer(server.baseUrl, publication.links.version)).text()).toBe(content);
+  });
+
+  test("ART-012: PostgreSQL review mode persists across replicas and replays its original state", async () => {
+    const identity = {apiToken: managedTestKey("postgres-review-mode"), installationId: "postgres-review-mode"};
+    let firstServer = await startInProcessExternalStorageServer(environment, identity);
+    const secondServer = await startInProcessExternalStorageServer(environment, identity);
+    const content = "<button>Immutable interactive artifact</button>";
+    const upload = await stageExternalStorageFile(firstServer.baseUrl, identity.apiToken, content);
+    const committed = await fetch(upload.commitUrl, {
+      body: JSON.stringify({target: {
+        accessSetting: "public_link", kind: "new_artifact", name: "Review mode", reviewMode: "interact",
+      }}),
+      headers: mutationHeaders(identity.apiToken, "postgres-review-mode-publish"),
+      method: "POST",
+    });
+    expect(committed.status).toBe(201);
+    const publication = publishResponseSchema.extend({artifact: z.object({id: z.string(), reviewMode: z.enum(["annotate", "interact"])})})
+      .parse(await committed.json());
+    expect(publication.artifact.reviewMode).toBe("interact");
+    const changeMode = (baseUrl: string, reviewMode: "annotate" | "interact", key: string) => mutateArtifact(
+      baseUrl, identity.apiToken, `/api/v1/artifacts/${publication.artifact.id}/review-mode`, "PATCH", key,
+      {expectedCurrentVersionId: publication.version.id, reviewMode},
+    );
+    const firstChanges = await Promise.all([
+      changeMode(firstServer.baseUrl, "annotate", "postgres-review-mode-first"),
+      changeMode(secondServer.baseUrl, "annotate", "postgres-review-mode-first"),
+    ]);
+    expect(firstChanges.map(({status}) => status)).toEqual([200, 200]);
+    expect((await changeMode(secondServer.baseUrl, "interact", "postgres-review-mode-second")).status).toBe(200);
+    await firstServer.stop();
+    firstServer = await startInProcessExternalStorageServer(environment, identity);
+    const replay = await changeMode(firstServer.baseUrl, "annotate", "postgres-review-mode-first");
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toMatchObject({artifact: {reviewMode: "annotate"}, replayed: true, version: publication.version});
+    const details = await authenticatedFetch(firstServer.baseUrl, identity.apiToken, `/api/v1/artifacts/${publication.artifact.id}`);
+    expect(await details.json()).toMatchObject({artifact: {reviewMode: "interact"}, current: {version: publication.version}});
+    const savedContent = await fetchContentThroughServer(firstServer.baseUrl, publication.links.version);
+    expect(savedContent.status).toBe(200);
+    expect(await savedContent.text()).toBe(content);
+    const actions = await authenticatedFetch(firstServer.baseUrl, identity.apiToken, `/api/v1/artifacts/${publication.artifact.id}/actions`);
+    expect(z.object({actions: z.array(z.object({action: z.string()}))}).parse(await actions.json())
+      .actions.map(({action}) => action).toSorted()).toEqual(["change_review_mode", "change_review_mode", "publish"]);
+  });
+
   test("GIT-010 GIT-013 foundation: Postgres enables Git history and preserves provider identity", async () => {
     const identity = {
       apiToken: managedTestKey("postgres-git-history"),
@@ -517,9 +622,14 @@ describe.sequential("external-storage Postgres and S3 runtime", () => {
           "ALTER TABLE staged_uploads DROP COLUMN project_id CASCADE",
           "ALTER TABLE actions DROP COLUMN project_id CASCADE",
           "ALTER TABLE idempotency_records DROP COLUMN project_id CASCADE",
+          "ALTER TABLE idempotency_records DROP COLUMN review_mode",
           "ALTER TABLE versions DROP COLUMN project_id CASCADE",
+         "ALTER TABLE idempotency_records DROP COLUMN restricted",
+          "ALTER TABLE artifacts DROP COLUMN restricted",
+          "ALTER TABLE artifacts DROP COLUMN owner_principal_id",
           "ALTER TABLE staged_uploads DROP COLUMN grant_digest",
           "ALTER TABLE artifacts DROP COLUMN search_name",
+          "ALTER TABLE artifacts DROP COLUMN review_mode",
           "ALTER TABLE artifacts DROP COLUMN project_id CASCADE",
           "ALTER TABLE login_attempts DROP COLUMN nonce",
           "DROP TABLE comment_replies",
@@ -1026,6 +1136,174 @@ describe.sequential("external-storage Postgres and S3 runtime", () => {
       )).toHaveLength(1);
     } finally {
       await database.close();
+    }
+  });
+
+  test("external-storage foundation: the compiled directory sync CLI reconciles Postgres members from Keycloak groups", async () => {
+    const database = await PostgresDatabase.open({
+      maxConnections: 2,
+      url: Redacted.make(environment.databaseUrl),
+    }, "validate");
+    const keycloak = await startStubKeycloak();
+    const syncInstallation = `directory-sync-${randomUUID()}`;
+    try {
+      // The sync runs through the compiled CLI against a fresh installation.
+      const syncEnvironment = {
+        ARTIFACT_SERVER_API_TOKEN: managedTestKey(syncInstallation),
+        ARTIFACT_SERVER_BOOTSTRAP_ADMIN_EMAIL: oidcAdministratorEmail,
+        ARTIFACT_SERVER_CONTENT_DOMAIN: "content.example.net",
+        ARTIFACT_SERVER_DATABASE_URL: environment.databaseUrl,
+        ARTIFACT_SERVER_INSTALLATION_ID: syncInstallation,
+        ARTIFACT_SERVER_OIDC_ADMINISTRATOR_GROUPS: "artifact-admins",
+        ARTIFACT_SERVER_OIDC_CLIENT_ID: "external-storage-integration",
+        ARTIFACT_SERVER_OIDC_DIRECTORY_CLIENT_ID: keycloak.clientId,
+        ARTIFACT_SERVER_OIDC_DIRECTORY_CLIENT_SECRET: keycloak.clientSecret,
+        ARTIFACT_SERVER_OIDC_DIRECTORY_PROVIDER: "keycloak",
+        ARTIFACT_SERVER_OIDC_ISSUER: keycloak.issuer,
+        ARTIFACT_SERVER_OIDC_MEMBER_GROUPS: "artifact-users",
+        ARTIFACT_SERVER_ORIGIN: "https://artifacts.example.com",
+        ARTIFACT_SERVER_S3_ACCESS_KEY_ID: environment.accessKey,
+        ARTIFACT_SERVER_S3_BUCKET: bucket,
+        ARTIFACT_SERVER_S3_ENDPOINT: environment.endpoint,
+        ARTIFACT_SERVER_S3_FORCE_PATH_STYLE: "true",
+        ARTIFACT_SERVER_S3_REGION: region,
+        ARTIFACT_SERVER_S3_SECRET_ACCESS_KEY: environment.secretKey,
+      };
+      const sync = async () => {
+        const result = await runExternalCli([
+          "maintenance",
+          "sync-directory",
+          "--once",
+          "--mode",
+          "external-storage",
+        ], syncEnvironment);
+        if (result.exitCode !== 0) {
+          return {failure: result.output};
+        }
+        return {report: z.record(z.string(), z.number())
+          .parse(JSON.parse(result.output.split("\n").at(-1) ?? ""))};
+      };
+      const synced = new PostgresIdentityRepository(database, syncInstallation);
+      const members = async () =>
+        (await synced.listMembers(syncInstallation))
+          .map(({email, role, status}) => ({email, role, status}))
+          .toSorted((left, right) => left.email.localeCompare(right.email));
+
+      keycloak.groups.set("artifact-admins", [keycloakUser("ada")]);
+      keycloak.groups.set("artifact-users", [
+        keycloakUser("bob"),
+        keycloakUser("carol", {emailVerified: false}),
+      ]);
+      expect(await sync()).toEqual({report: {
+        groups: 2,
+        directoryUsers: 3,
+        admitted: 2,
+        reactivated: 0,
+        roleChanged: 0,
+        deactivated: 0,
+        retained: 0,
+        unchanged: 0,
+        skipped: 1,
+      }});
+
+      keycloak.groups.set("artifact-admins", [keycloakUser("bob")]);
+      keycloak.groups.set("artifact-users", [keycloakUser("ada")]);
+      expect(await sync()).toMatchObject({report: {roleChanged: 2}});
+      expect(await members()).toEqual([
+        {email: "ada@example.test", role: "member", status: "active"},
+        {email: "bob@example.test", role: "administrator", status: "active"},
+      ]);
+
+      // A directory that names no eligible administrator keeps the last one.
+      keycloak.groups.set("artifact-admins", [
+        keycloakUser("erin", {enabled: false}),
+      ]);
+      expect(await sync()).toMatchObject({report: {deactivated: 0, retained: 1}});
+      expect(await members()).toEqual([
+        {email: "ada@example.test", role: "member", status: "active"},
+        {email: "bob@example.test", role: "administrator", status: "active"},
+      ]);
+
+      // An empty configured group reads as a failed read and changes nothing.
+      keycloak.groups.set("artifact-admins", []);
+      expect(await sync()).toEqual({failure: expect.stringContaining(
+        "no members in the configured group artifact-admins",
+      )});
+      keycloak.groups.set("artifact-admins", [keycloakUser("bob")]);
+
+      keycloak.groups.delete("artifact-users");
+      const refused = await sync();
+      expect(refused).toEqual({failure: expect.stringContaining(
+        "The Keycloak group artifact-users does not exist.",
+      )});
+      expect(await members()).toHaveLength(2);
+    } finally {
+      await keycloak.stop();
+      await database.close();
+    }
+  });
+
+  test("AUTH-037: OIDC admission converges across Postgres replicas and refuses inactive subjects", async () => {
+    const previousClaims = {...oidcProvider.claims};
+    const identity = {
+      apiToken: managedTestKey("oidc-auto-admission"),
+      installationId: "external-storage-oidc-auto-admission",
+      autoAdmit: true,
+    };
+    const [first, second] = await Promise.all([
+      startExternalStorageProcess(environment, identity),
+      startInProcessExternalStorageServer(environment, identity, {
+        externalIdentityAdmissionPolicy: {provider: `oidc:${oidcProvider.issuer}`, allowedEmailDomains: []},
+      }),
+    ]);
+    try {
+      oidcProvider.claims.email = oidcAdministratorEmail;
+      oidcProvider.claims.subject = "postgres-admission-administrator";
+      oidcProvider.claims.emailVerified = true;
+      const administrator = await oidcBrowserLogin(first.baseUrl);
+      expect(administrator.status).toBe(303);
+      const adminCookies = applicationCookies(administrator.headers.getSetCookie());
+      oidcProvider.claims.email = "member@ackstorm.com";
+      oidcProvider.claims.subject = "postgres-admission-member";
+      const responses = await Promise.all(Array.from({length: 12}, (_, index) =>
+        oidcBrowserLogin(index % 2 === 0 ? first.baseUrl : second.baseUrl)
+      ));
+      expect(responses.map((response) => response.status)).toEqual(Array(12).fill(303));
+      const members = await Promise.all(responses.map(async (response) => {
+        const session = await fetch(`${second.baseUrl}/api/v1/session`, {
+          headers: {Cookie: applicationCookies(response.headers.getSetCookie()).header},
+        });
+        expect(session.status).toBe(200);
+        return z.object({principal: z.object({id: z.string(), membershipRole: z.literal("member")})})
+          .parse(await session.json()).principal;
+      }));
+      expect(members.every((member) => member.id === members[0]?.id)).toBe(true);
+      const member = members[0];
+      if (member === undefined) throw new Error("No member was admitted.");
+      const listed = await fetch(`${first.baseUrl}/api/v1/members`, {headers: {Cookie: adminCookies.header}});
+      expect(z.object({members: z.array(z.object({id: z.string()}))}).parse(await listed.json()).members)
+        .toHaveLength(2);
+      const deactivated = await fetch(`${first.baseUrl}/api/v1/members/${member.id}/deactivate`, {
+        headers: browserMutationHeaders("https://artifacts.example.com", adminCookies), method: "POST",
+      });
+      expect(deactivated.status).toBe(200);
+      oidcProvider.claims.email = "changed@ackstorm.com";
+      const denied = await oidcBrowserLogin(second.baseUrl);
+      expect(denied.status).toBe(403);
+      expect(denied.headers.getSetCookie()).toEqual([]);
+      const database = await PostgresDatabase.open({maxConnections: 2, url: Redacted.make(environment.databaseUrl)}, "validate");
+      try {
+        const repository = new PostgresIdentityRepository(database, identity.installationId);
+        expect(await repository.findMemberByEmail(identity.installationId, "member@ackstorm.com"))
+          .toMatchObject({id: member.id, status: "inactive"});
+        expect(await repository.findMemberByExternalIdentity(identity.installationId, `oidc:${oidcProvider.issuer}`, "postgres-admission-member"))
+          .toMatchObject({id: member.id, status: "inactive"});
+        expect(await repository.listMembers(identity.installationId)).toHaveLength(2);
+      } finally {
+        await database.close();
+      }
+    } finally {
+      Object.assign(oidcProvider.claims, previousClaims);
     }
   });
 
@@ -2080,6 +2358,130 @@ describe.sequential("external-storage Postgres and S3 runtime", () => {
     }
   });
 
+  test("external-storage foundation: Postgres records owners and keeps restricted artifacts out of other readers' listings", async () => {
+    expect.hasAssertions();
+    const ownerIdentity = {
+      apiToken: managedTestKey("postgres-owner"),
+      installationId: `postgres-owner-${randomUUID()}`,
+    };
+    const server = await startInProcessExternalStorageServer(
+      environment,
+      ownerIdentity,
+    );
+    const [kept, shared] = await Promise.all([
+      publishNew(server.baseUrl, ownerIdentity.apiToken, {
+        content: "<p>kept</p>",
+        idempotencyKey: `owner-kept-${randomUUID()}`,
+        name: "Kept page",
+      }),
+      publishNew(server.baseUrl, ownerIdentity.apiToken, {
+        content: "<p>shared</p>",
+        idempotencyKey: `owner-shared-${randomUUID()}`,
+        name: "Shared page",
+      }),
+    ]);
+    const owner = managedTestPrincipal(ownerIdentity.apiToken).principalId;
+    const projectId = kept.body.artifact.projectId;
+    const database = await PostgresDatabase.open({
+      maxConnections: 2,
+      url: Redacted.make(environment.databaseUrl),
+    }, "validate");
+    try {
+      const repository = await PostgresArtifactRepository.open(
+        database,
+        ownerIdentity.installationId,
+      );
+      expect((await repository.findArtifact(projectId, kept.body.artifact.id))
+        ?.ownerPrincipalId).toBe(owner);
+
+      const restrict = {
+        accessSetting: "restricted",
+        expectedAccessSetting: "public_link",
+        artifactId: kept.body.artifact.id,
+        authorizedByPrincipalId: null,
+        createdAt: new Date().toISOString(),
+        expectedCurrentVersionId: kept.body.version.id,
+        idempotencyKey: `owner-restrict-${randomUUID()}`,
+        inputDigest: "owner-restrict",
+        principalId: owner,
+        projectId,
+      } as const;
+      expect((await repository.changeAccessSetting(restrict)).artifact.accessSetting)
+        .toBe("restricted");
+      const replayed = await repository.changeAccessSetting(restrict);
+      expect(replayed).toMatchObject({
+        artifact: {accessSetting: "restricted"},
+        replayed: true,
+      });
+
+      await expect(repository.changeAccessSetting({
+        ...restrict,
+        accessSetting: "account_required",
+        idempotencyKey: `stale-access-${randomUUID()}`,
+        inputDigest: "stale-access",
+      })).rejects.toMatchObject({_tag: "ArtifactMutationConflict"});
+      expect((await repository.findArtifact(projectId, kept.body.artifact.id))
+        ?.accessSetting).toBe("restricted");
+
+      const listedFor = async (
+        restrictedScope: Parameters<typeof repository.listArtifacts>[0]["restrictedScope"],
+      ): Promise<readonly string[]> =>
+        (await repository.listArtifacts({
+          comments: "all",
+          cursor: null,
+          limit: 10,
+          projectId,
+          restrictedScope,
+          sort: "newest",
+          tags: [],
+        })).items.map(({name}) => name).toSorted();
+      expect(await listedFor({kind: "none"})).toEqual(["Shared page"]);
+      expect(await listedFor({kind: "owned", principalId: "member_someone_else"}))
+        .toEqual(["Shared page"]);
+      expect(await listedFor({kind: "owned", principalId: owner}))
+        .toEqual(["Kept page", "Shared page"]);
+      expect(await listedFor({kind: "all"})).toEqual(["Kept page", "Shared page"]);
+      expect((await repository.findArtifact(projectId, shared.body.artifact.id))
+        ?.accessSetting).toBe("public_link");
+
+      // An administrator hands the restricted page to another member.
+      const transferred = await repository.transferOwnership({
+        artifactId: kept.body.artifact.id,
+        authorizedByPrincipalId: null,
+        createdAt: new Date().toISOString(),
+        expectedCurrentVersionId: kept.body.version.id,
+        idempotencyKey: `owner-transfer-${randomUUID()}`,
+        inputDigest: "owner-transfer",
+        ownerPrincipalId: "member_new_owner",
+        principalId: "member_administrator",
+        projectId,
+      });
+      expect(transferred.artifact).toMatchObject({
+        accessSetting: "restricted",
+        ownerPrincipalId: "member_new_owner",
+      });
+      expect(await listedFor({kind: "owned", principalId: "member_new_owner"}))
+        .toEqual(["Kept page", "Shared page"]);
+      expect(await listedFor({kind: "owned", principalId: owner}))
+        .toEqual(["Shared page"]);
+
+      // A restricted artifact is left out of the Git history estimate, and
+      // the claim step's sweep for restricted mirror jobs runs cleanly.
+      expect((await repository.estimateProjectGitHistory(projectId, {
+        fileCopyBytes: 1_000_000,
+        versionCopyBytes: 1_000_000,
+      })).repositories).toBe(1);
+      const now = new Date();
+      expect(await repository.claimGitHistoryJob(
+        now.toISOString(),
+        new Date(now.getTime() + 45_000).toISOString(),
+      )).toBeNull();
+    } finally {
+      await database.close();
+      await server.stop();
+    }
+  });
+
   test("external-storage foundation: Postgres serves the dispatch mailbox, lease reclaim, and consumptive comment listings", async () => {
     expect.hasAssertions();
     const dispatchIdentity = {
@@ -2187,6 +2589,7 @@ describe.sequential("external-storage Postgres and S3 runtime", () => {
         installationId: dispatchIdentity.installationId,
         note: "Fix both before the review.",
         projectId: defaultProjectId,
+        restrictedScope: {kind: "all"},
         sender,
         threadIds: [firstThreadId, secondThreadId],
       });
@@ -2205,6 +2608,7 @@ describe.sequential("external-storage Postgres and S3 runtime", () => {
         installationId: dispatchIdentity.installationId,
         note: "Fix both before the review.",
         projectId: defaultProjectId,
+        restrictedScope: {kind: "all"},
         sender,
         threadIds: [firstThreadId, secondThreadId],
       });
@@ -2240,6 +2644,7 @@ describe.sequential("external-storage Postgres and S3 runtime", () => {
         installationId: dispatchIdentity.installationId,
         note: null,
         projectId: defaultProjectId,
+        restrictedScope: {kind: "all"},
         sender,
         threadIds: [secondThreadId, thirdThreadId],
       })).rejects.toMatchObject({_tag: "InvalidDispatch"});
@@ -2303,6 +2708,7 @@ describe.sequential("external-storage Postgres and S3 runtime", () => {
         installationId: dispatchIdentity.installationId,
         note: null,
         projectId: defaultProjectId,
+        restrictedScope: {kind: "all"},
         sender,
         threadIds: [thirdThreadId],
       });
@@ -2463,6 +2869,7 @@ describe.sequential("external-storage Postgres and S3 runtime", () => {
         installationId: identity.installationId,
         note: null,
         projectId: defaultProjectId,
+        restrictedScope: {kind: "all"},
         sender,
         threadIds: [threadId],
       });
@@ -2636,6 +3043,7 @@ function startExternalStorageProcess(
     readonly apiToken: string;
     readonly installationId: string;
     readonly storageBucket?: string;
+    readonly autoAdmit?: boolean;
   },
 ): Promise<ExternalStorageProcess> {
   const child = spawn(
@@ -2645,6 +3053,7 @@ function startExternalStorageProcess(
       cwd: repositoryRoot,
       env: {
         ...process.env,
+        ARTIFACT_SERVER_OIDC_AUTO_ADMIT: identity.autoAdmit === true ? "true" : "false",
         ARTIFACT_SERVER_API_TOKEN: identity.apiToken,
         ARTIFACT_SERVER_BOOTSTRAP_ADMIN_EMAIL: oidcAdministratorEmail,
         ARTIFACT_SERVER_CONTENT_DOMAIN: "content.example.net",
@@ -2695,6 +3104,7 @@ async function startInProcessExternalStorageServer(
   options: {
     readonly gitHistory?: NodeGitHistoryConfiguration;
     readonly gitHistoryHealthProbe?: GitHistoryProviderHealthProbe;
+    readonly externalIdentityAdmissionPolicy?: ExternalIdentityAdmissionPolicy;
   } = {},
 ): Promise<InProcessExternalStorageServer> {
   const server = await startExternalStorageServer({
@@ -3097,6 +3507,7 @@ function patchCommentThread(
 }
 
 type ArtifactMutationBody =
+  | {readonly expectedCurrentVersionId: string; readonly reviewMode: "annotate" | "interact"}
   | {readonly expectedCurrentVersionId: string}
   | {
     readonly accessSetting: "account_required" | "public_link";

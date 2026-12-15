@@ -219,6 +219,19 @@ export const defineCloudflareFoundation = Effect.fn(
         ARTIFACT_SERVER_OIDC_SCOPES: input.oidcScopes,
       };
     }
+    if (input.oidcAutoAdmit !== undefined) {
+      workerEnvironment = {
+        ...workerEnvironment,
+        ARTIFACT_SERVER_OIDC_AUTO_ADMIT: input.oidcAutoAdmit ? "true" : "false",
+      };
+    }
+    if (input.oidcAllowedEmailDomains !== undefined) {
+      workerEnvironment = {
+        ...workerEnvironment,
+        ARTIFACT_SERVER_OIDC_ALLOWED_EMAIL_DOMAINS:
+          input.oidcAllowedEmailDomains.join(","),
+      };
+    }
   }
   if (input.autoAdmitOidcMembers === true) {
     workerEnvironment = {

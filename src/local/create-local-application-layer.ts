@@ -3,6 +3,12 @@ import {createHash, randomUUID, timingSafeEqual} from "node:crypto";
 import { DateTime, Effect, Layer, Redacted } from "effect";
 
 import {
+  type ArtifactViewerDirectory,
+  ArtifactVisibilityService,
+  type ArtifactVisibilityDependencies,
+} from "../application/artifact-visibility.js";
+
+import {
   AuthenticationService,
   type BearerCredentialVerifier,
   type ExternalMcpBearerVerifier,
@@ -10,6 +16,7 @@ import {
 import {
   digestIdentitySecret,
   InstallationAccessService,
+  type InstallationAccessDependencies,
 } from "../application/installation-access.js";
 import {
   defaultSessionLifetimeHours,
@@ -128,7 +135,9 @@ import type {
   StagedUploadRepository,
   StagingStore,
 } from "../core/ports.js";
+import type {GroupRolePolicy} from "../core/group-role-policy.js";
 import type {IdentityRepository} from "../core/identity-ports.js";
+import type {ExternalIdentityAdmissionPolicy} from "../core/installation-identity.js";
 import type { ManifestEntry } from "../core/model.js";
 import {randomBase64Url} from "../core/random.js";
 import {uploadGrantPrefix} from "../core/upload-grant.js";
@@ -148,14 +157,15 @@ import type {
 /** Concrete Node adapters reused by the Effect application layer. */
 export interface ApplicationAdapters {
   readonly apiToken: Redacted.Redacted | null;
-  /** When true, verified OIDC users with no member record are auto-admitted. */
-  readonly autoAdmitExternalMembers?: boolean;
   readonly blobs: BlobStore;
   readonly bootstrapAdministratorEmail: string;
+  readonly externalIdentityAdmissionPolicy?: ExternalIdentityAdmissionPolicy;
   readonly clock: Clock;
   readonly externalApiBearerVerifier: BearerCredentialVerifier | null;
   readonly externalMcpBearerVerifier: BearerCredentialVerifier | null;
   readonly externalMcpOAuthVerifier: ExternalMcpBearerVerifier | null;
+  /** Issuer groups that admit people and set their role; absent keeps admission manual. */
+  readonly groupRolePolicy?: GroupRolePolicy | null;
   /**
    * Agent-dispatch persistence. Every backend implements the dispatch tables,
    * so omitting the slot is a compile error rather than a runtime failure.
@@ -268,6 +278,47 @@ export function createApplicationLayer(
           try: () => adapters.repository.commitVersion(command),
           catch: classifyCommitVersionFailure,
         }),
+    },
+  };
+  // The only place raw artifact reads are handed to the application layer:
+  // every service reads artifacts through the visibility gate built on these.
+  const memberDirectory: ArtifactViewerDirectory = {
+    findMembership: (principalId) => Effect.tryPromise({
+      try: async () => {
+        const member = await adapters.identityRepository.findMember(
+          adapters.installationId,
+          principalId,
+        );
+        return member === null
+          ? null
+          : {role: member.role, status: member.status};
+      },
+      catch: (cause) => repositoryFailure("findArtifactViewer", cause),
+    }),
+  };
+  const visibilityDependencies: ArtifactVisibilityDependencies = {
+    directory: memberDirectory,
+    repository: {
+      findArtifact: (projectId, artifactId) =>
+        Effect.tryPromise({
+          try: () => adapters.repository.findArtifact(projectId, artifactId),
+          catch: (cause) => repositoryFailure("findArtifact", cause),
+        }),
+      findArtifactForAdministration: (projectId, artifactId) =>
+        Effect.tryPromise({
+          try: () =>
+            adapters.repository.findArtifactForAdministration(
+              projectId,
+              artifactId,
+            ),
+          catch: (cause) =>
+            repositoryFailure("findArtifactForAdministration", cause),
+        }),
+      findCurrentVersion: (projectId, artifactId) =>
+        Effect.tryPromise({
+          try: () => adapters.repository.findCurrentVersion(projectId, artifactId),
+          catch: (cause) => repositoryFailure("findCurrentVersion", cause),
+        }),
       findIdempotentPublication: (projectId, idempotencyKey, inputDigest) =>
         Effect.tryPromise({
           try: () =>
@@ -281,10 +332,20 @@ export function createApplicationLayer(
               ? cause
               : repositoryFailure("findIdempotentPublication", cause),
         }),
-      findCurrentVersion: (projectId, artifactId) =>
+      findVersionRecord: (projectId, artifactId, versionId) =>
         Effect.tryPromise({
-          try: () => adapters.repository.findCurrentVersion(projectId, artifactId),
-          catch: (cause) => repositoryFailure("findCurrentVersion", cause),
+          try: () =>
+            adapters.repository.findVersionRecord(
+              projectId,
+              artifactId,
+              versionId,
+            ),
+          catch: (cause) => repositoryFailure("findVersionRecord", cause),
+        }),
+      listArtifactVersions: (projectId, artifactId) =>
+        Effect.tryPromise({
+          try: () => adapters.repository.listArtifactVersions(projectId, artifactId),
+          catch: (cause) => repositoryFailure("listArtifactVersions", cause),
         }),
     },
   };
@@ -467,10 +528,6 @@ export function createApplicationLayer(
   const gitHistoryAccessDependencies: GitHistoryAccessDependencies = {
     provider: adapters.gitHistoryProvider ?? null,
     repository: {
-      findArtifact: (projectId, artifactId) => Effect.tryPromise({
-        try: () => adapters.repository.findArtifact(projectId, artifactId),
-        catch: (cause) => repositoryFailure("findArtifact", cause),
-      }),
       findGitHistoryRepository: (projectId, artifactId) => Effect.tryPromise({
         try: () => adapters.repository.findGitHistoryRepository(projectId, artifactId),
         catch: (cause) => repositoryFailure("findGitHistoryRepository", cause),
@@ -483,11 +540,17 @@ export function createApplicationLayer(
   };
   const managementDependencies: ArtifactManagementDependencies = {
     clock,
+    members: memberDirectory,
     repository: {
       changeAccessSetting: (command) =>
         Effect.tryPromise({
           try: () => adapters.repository.changeAccessSetting(command),
           catch: classifyChangeAccessFailure,
+        }),
+      changeReviewMode: (command) =>
+        Effect.tryPromise({
+          try: () => adapters.repository.changeReviewMode(command),
+          catch: classifyChangeReviewModeFailure,
         }),
       changeTags: (command) =>
         Effect.tryPromise({
@@ -499,39 +562,13 @@ export function createApplicationLayer(
           try: () => adapters.repository.deleteArtifact(command),
           catch: classifyDeleteFailure,
         }),
-      findArtifact: (projectId, artifactId) =>
+      listArtifactActions: (artifact, command) =>
         Effect.tryPromise({
-          try: () => adapters.repository.findArtifact(projectId, artifactId),
-          catch: (cause) => repositoryFailure("findArtifact", cause),
-        }),
-      findArtifactForAdministration: (projectId, artifactId) =>
-        Effect.tryPromise({
-          try: () =>
-            adapters.repository.findArtifactForAdministration(
-              projectId,
-              artifactId,
-            ),
-          catch: (cause) =>
-            repositoryFailure("findArtifactForAdministration", cause),
-        }),
-      findVersionRecord: (projectId, artifactId, versionId) =>
-        Effect.tryPromise({
-          try: () =>
-            adapters.repository.findVersionRecord(
-              projectId,
-              artifactId,
-              versionId,
-            ),
-          catch: (cause) => repositoryFailure("findVersionRecord", cause),
-        }),
-      listArtifactVersions: (projectId, artifactId) =>
-        Effect.tryPromise({
-          try: () => adapters.repository.listArtifactVersions(projectId, artifactId),
-          catch: (cause) => repositoryFailure("listArtifactVersions", cause),
-        }),
-      listArtifactActions: (command) =>
-        Effect.tryPromise({
-          try: () => adapters.repository.listArtifactActions(command),
+          try: () => adapters.repository.listArtifactActions({
+            ...command,
+            artifactId: artifact.id,
+            projectId: artifact.projectId,
+          }),
           catch: (cause) => repositoryFailure("listArtifactActions", cause),
         }),
       listArtifacts: (command) =>
@@ -543,6 +580,11 @@ export function createApplicationLayer(
         Effect.tryPromise({
           try: () => adapters.repository.restoreVersion(command),
           catch: classifyRestoreFailure,
+        }),
+      transferOwnership: (command) =>
+        Effect.tryPromise({
+          try: () => adapters.repository.transferOwnership(command),
+          catch: classifyChangeAccessFailure,
         }),
     },
   };
@@ -571,29 +613,25 @@ export function createApplicationLayer(
         "deleteCommentThread",
         () => adapters.repository.deleteThread(command),
       ),
-      findArtifact: (projectId, artifactId) => commentEffect(
-        "findArtifact",
-        () => adapters.repository.findArtifact(projectId, artifactId),
-      ),
-      findVersionRecord: (projectId, artifactId, versionId) => commentEffect(
-        "findVersionRecord",
-        () => adapters.repository.findVersionRecord(
-          projectId,
-          artifactId,
-          versionId,
-        ),
-      ),
-      findThread: (projectId, artifactId, threadId) => commentEffect(
+      findThread: (artifact, threadId) => commentEffect(
         "findCommentThread",
-        () => adapters.repository.findThread(projectId, artifactId, threadId),
+        () => adapters.repository.findThread(
+          artifact.projectId,
+          artifact.id,
+          threadId,
+        ),
       ),
       listReplies: (threadId) => commentEffect(
         "listCommentReplies",
         () => adapters.repository.listReplies(threadId),
       ),
-      listThreads: (command) => commentEffect(
+      listThreads: (artifact, command) => commentEffect(
         "listCommentThreads",
-        () => adapters.repository.listThreads(command),
+        () => adapters.repository.listThreads({
+          ...command,
+          artifactId: artifact.id,
+          projectId: artifact.projectId,
+        }),
       ),
       updateReply: (command) => commentEffect(
         "updateCommentReply",
@@ -685,10 +723,6 @@ export function createApplicationLayer(
             new BlobStorageFailure({cause, operation: "open"}),
         }),
     },
-    repository: {
-      findArtifact: managementDependencies.repository.findArtifact,
-      findVersionRecord: managementDependencies.repository.findVersionRecord,
-    },
   };
 
   const contentDependencies: ContentAccessDependencies = {
@@ -723,21 +757,6 @@ export function createApplicationLayer(
         Effect.tryPromise({
           try: () => adapters.repository.findPreviewLease(tokenDigest, requestTime),
           catch: (cause) => repositoryFailure("findPreviewLease", cause),
-        }),
-      findCurrentVersion: (projectId, artifactId) =>
-        Effect.tryPromise({
-          try: () => adapters.repository.findCurrentVersion(projectId, artifactId),
-          catch: (cause) => repositoryFailure("findCurrentVersion", cause),
-        }),
-      findVersionRecord: (projectId, artifactId, versionId) =>
-        Effect.tryPromise({
-          try: () =>
-            adapters.repository.findVersionRecord(
-              projectId,
-              artifactId,
-              versionId,
-            ),
-          catch: (cause) => repositoryFailure("findVersionRecord", cause),
         }),
       findVersionContent: (contentToken, requestedPath, fallback) =>
         Effect.tryPromise({
@@ -782,10 +801,10 @@ export function createApplicationLayer(
     membershipRole: membershipRoles.member,
   };
   const identityRepository = adapters.identityRepository;
-  const identityLayer = InstallationAccessService.layer({
-    autoAdmitExternalMembers: adapters.autoAdmitExternalMembers ?? false,
+  const identityDependencies: InstallationAccessDependencies = {
     bootstrapAdministratorEmail: adapters.bootstrapAdministratorEmail,
     clock: adapters.clock,
+    groupRolePolicy: adapters.groupRolePolicy ?? null,
     ids: {
       apiKeyId: () => `key_${randomUUID()}`,
       memberId: () => `member_${randomUUID()}`,
@@ -871,6 +890,10 @@ export function createApplicationLayer(
         "findMemberByEmail",
         () => identityRepository.findMemberByEmail(installationId, email),
       ),
+      findMemberByExternalIdentity: (installationId, provider, subject) => identityEffect(
+        "findMemberByExternalIdentity",
+        () => identityRepository.findMemberByExternalIdentity(installationId, provider, subject),
+      ),
       findActiveMemberByExternalIdentity: (
         installationId,
         provider,
@@ -942,7 +965,11 @@ export function createApplicationLayer(
     },
     sessionLifetimeMilliseconds: adapters.sessionLifetimeMilliseconds ??
       sessionLifetimeMillisecondsFromHours(defaultSessionLifetimeHours),
-  });
+  };
+  if (adapters.externalIdentityAdmissionPolicy !== undefined) {
+    Object.assign(identityDependencies, {externalIdentityAdmissionPolicy: adapters.externalIdentityAdmissionPolicy});
+  }
+  const identityLayer = InstallationAccessService.layer(identityDependencies);
   const authenticationLayer = Layer.effect(
     AuthenticationService,
     InstallationAccessService.use((installationAccess) => {
@@ -1002,6 +1029,8 @@ export function createApplicationLayer(
           }));
         }
         const verified = yield* verifier.verify(credential);
+        // Under an issuer group policy this answers null, so every token's
+        // groups are evaluated again and a removed group takes effect at once.
         let principal = yield* installationAccess.authenticateExternalSubject(
           verified.provider,
           verified.subject,
@@ -1051,18 +1080,23 @@ export function createApplicationLayer(
   const authorizationLayer = AuthorizationService.layer({
     installationId: adapters.installationId,
   });
+  // Every service that reads artifacts receives them only through this gate.
+  const policyLayer = Layer.mergeAll(
+    authorizationLayer,
+    ArtifactVisibilityService.layer(visibilityDependencies),
+  );
   const projectLayer = ProjectManagementService.layer(projectDependencies).pipe(
-    Layer.provideMerge(authorizationLayer),
+    Layer.provideMerge(policyLayer),
   );
   const projectGitHistoryLayer = ProjectGitHistoryService.layer(
     projectGitHistoryDependencies,
-  ).pipe(Layer.provideMerge(Layer.mergeAll(authorizationLayer, projectLayer)));
+  ).pipe(Layer.provideMerge(Layer.mergeAll(policyLayer, projectLayer)));
   const gitHistoryAccessLayer = GitHistoryAccessService.layer(
     gitHistoryAccessDependencies,
-  ).pipe(Layer.provideMerge(Layer.mergeAll(authorizationLayer, projectLayer)));
+  ).pipe(Layer.provideMerge(Layer.mergeAll(policyLayer, projectLayer)));
 
   const publishLayer = PublishArtifactService.layer(publishDependencies).pipe(
-    Layer.provideMerge(authorizationLayer),
+    Layer.provideMerge(policyLayer),
   );
   const stagedLayer = StagedUploadService.layer(stagedDependencies).pipe(
     Layer.provideMerge(Layer.mergeAll(publishLayer, projectLayer)),
@@ -1078,13 +1112,13 @@ export function createApplicationLayer(
     storage: stagedDependencies.staging,
   });
   const contentLayer = ContentAccessService.layer(contentDependencies).pipe(
-    Layer.provideMerge(Layer.mergeAll(authorizationLayer, projectLayer)),
+    Layer.provideMerge(Layer.mergeAll(policyLayer, projectLayer)),
   );
   const managementLayer = ArtifactManagementService.layer(
     managementDependencies,
   ).pipe(
     Layer.provideMerge(
-      Layer.mergeAll(authorizationLayer, identityLayer, projectLayer),
+      Layer.mergeAll(policyLayer, identityLayer, projectLayer),
     ),
   );
   const linked = adapters.linked;
@@ -1102,9 +1136,12 @@ export function createApplicationLayer(
             try: () => linked.bindings.commitLinkedArtifact(command),
             catch: classifyLinkedCommitFailure,
           }),
-        findSourceBinding: (projectId, artifactId) =>
+        findSourceBinding: (artifact) =>
           Effect.tryPromise({
-            try: () => linked.bindings.findSourceBinding(projectId, artifactId),
+            try: () => linked.bindings.findSourceBinding(
+              artifact.projectId,
+              artifact.id,
+            ),
             catch: (cause) => repositoryFailure("linkedSource", cause),
           }),
         recordSourceFreshness: (command) =>
@@ -1140,46 +1177,29 @@ export function createApplicationLayer(
             manifestDigest,
             commitTime,
           ),
-        findCurrentVersion: (projectId, artifactId) =>
-          publishDependencies.repository.findCurrentVersion(
-            projectId,
-            artifactId,
-          ),
-        findIdempotentPublication: (projectId, idempotencyKey, inputDigest) =>
-          publishDependencies.repository.findIdempotentPublication(
-            projectId,
-            idempotencyKey,
-            inputDigest,
-          ),
-        findVersionRecord: (projectId, artifactId, versionId) =>
-          contentDependencies.repository.findVersionRecord(
-            projectId,
-            artifactId,
-            versionId,
-          ),
       },
       secrets: contentDependencies.secrets,
     }).pipe(
       Layer.provideMerge(
-        Layer.mergeAll(authorizationLayer, projectLayer, stagedLayer),
+        Layer.mergeAll(policyLayer, projectLayer, stagedLayer),
       ),
     );
   const commentLayer = ArtifactCommentService.layer(commentDependencies).pipe(
     Layer.provideMerge(
-      Layer.mergeAll(authorizationLayer, projectLayer, linkedLayer),
+      Layer.mergeAll(policyLayer, projectLayer, linkedLayer),
     ),
   );
   const dispatchLayer = AgentDispatchService.layer(dispatchDependencies).pipe(
-    Layer.provideMerge(Layer.mergeAll(authorizationLayer, projectLayer)),
+    Layer.provideMerge(Layer.mergeAll(policyLayer, projectLayer)),
   );
   const publicLinkAdministrationLayer = PublicLinkAdministrationService.layer(
     publicLinkAdministrationRepository,
   ).pipe(
-    Layer.provideMerge(Layer.mergeAll(authorizationLayer, managementLayer)),
+    Layer.provideMerge(Layer.mergeAll(policyLayer, managementLayer)),
   );
   const comparisonLayer = CompareArtifactService.layer(
     comparisonDependencies,
-  ).pipe(Layer.provideMerge(Layer.mergeAll(authorizationLayer, projectLayer)));
+  ).pipe(Layer.provideMerge(Layer.mergeAll(policyLayer, projectLayer)));
   return Layer.mergeAll(
     authenticationLayer,
     commentLayer,
@@ -1386,6 +1406,21 @@ function classifyChangeAccessFailure(cause: unknown):
     return cause;
   }
   return repositoryFailure("changeAccessSetting", cause);
+}
+
+function classifyChangeReviewModeFailure(cause: unknown):
+  | ArtifactNotFound
+  | ArtifactMutationConflict
+  | IdempotencyConflict
+  | ArtifactRepositoryFailure {
+  if (
+    cause instanceof ArtifactNotFound ||
+    cause instanceof ArtifactMutationConflict ||
+    cause instanceof IdempotencyConflict
+  ) {
+    return cause;
+  }
+  return repositoryFailure("changeReviewMode", cause);
 }
 
 function classifyChangeTagsFailure(cause: unknown):

@@ -295,6 +295,8 @@ describe("Alchemy foundation plan", () => {
   it("binds generic OIDC settings without WorkOS", async () => {
     const oidcInput = {
       ...validDeploymentInput,
+      oidcAllowedEmailDomains: ["example.com", "example.org"],
+      oidcAutoAdmit: true,
       oidcClientId: "artifact-server-cloudflare",
       oidcClientSecretRef:
         "cloudflare-secrets-store://artifact-server-oidc-client-secret",
@@ -327,6 +329,8 @@ describe("Alchemy foundation plan", () => {
     const environment = worker?.resource.Props.env;
 
     expect(environment).toMatchObject({
+      ARTIFACT_SERVER_OIDC_ALLOWED_EMAIL_DOMAINS: "example.com,example.org",
+      ARTIFACT_SERVER_OIDC_AUTO_ADMIT: "true",
       ARTIFACT_SERVER_OIDC_CLIENT_ID: oidcInput.oidcClientId,
       ARTIFACT_SERVER_OIDC_ISSUER: oidcInput.oidcIssuer,
       ARTIFACT_SERVER_OIDC_SCOPES: oidcInput.oidcScopes,
@@ -357,11 +361,10 @@ describe("Alchemy foundation plan", () => {
       accessSyncApiTokenSecretRef:
         "cloudflare-secrets-store://artifact-server-access-sync-token",
       accessSyncPolicyId: "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0",
+      accessAppAudience: "abc123def456",
+      accessLogin: true,
       accessTeamDomain: "https://team.cloudflareaccess.com",
       autoAdmitOidcMembers: true,
-      oidcClientId: "artifact-server-cloudflare",
-      oidcIssuer:
-        "https://team.cloudflareaccess.com/cdn-cgi/access/sso/oidc/client-id",
     };
     const resolveZoneId: CloudflareZoneResolver = ({hostname}) =>
       Effect.succeed(
@@ -389,7 +392,9 @@ describe("Alchemy foundation plan", () => {
 
     expect(environment).toMatchObject({
       ARTIFACT_SERVER_AUTO_ADMIT_OIDC_MEMBERS: "true",
+      ARTIFACT_SERVER_CF_ACCESS_APP_AUDIENCE: "abc123def456",
       ARTIFACT_SERVER_CF_ACCESS_AUDIENCES: "abc123def456,fedcba654321",
+      ARTIFACT_SERVER_CF_ACCESS_LOGIN: "true",
       ARTIFACT_SERVER_CF_ACCESS_SYNC_ACCOUNT_ID: accessInput.cloudflareAccountId,
       ARTIFACT_SERVER_CF_ACCESS_SYNC_POLICY_ID: accessInput.accessSyncPolicyId,
       ARTIFACT_SERVER_CF_ACCESS_TEAM_DOMAIN: accessInput.accessTeamDomain,

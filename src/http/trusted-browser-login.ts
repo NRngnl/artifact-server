@@ -83,10 +83,14 @@ export function trustedBrowserLoginMiddleware(
     }
     let matches: boolean;
     try {
+      // Only a browser login may admit automatically, so a person who is not
+      // yet a member falls through to completeExternalIdentity below.
       const expected = await dependencies.applicationRuntime.runPromise(
-        InstallationAccessService.use((access) => access.authenticateExternalIdentity(identity)),
+        InstallationAccessService.use((access) => access.authenticateExternalIdentity(identity)).pipe(
+          Effect.catchTag("IdentityAdmissionDenied", () => Effect.succeed(null)),
+        ),
       );
-      matches = current?.principal.id === expected.id;
+      matches = expected !== null && current?.principal.id === expected.id;
     } catch (error) {
       await revoke();
       throw error;

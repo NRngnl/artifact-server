@@ -31,6 +31,7 @@ import type {
 import {normalizeArtifactSearchText} from "../application/artifact-tags.js";
 import {
   accessSettings,
+  reviewModes,
   agentBeaconStates,
   agentDispatchStates,
   artifactActionKinds,
@@ -82,7 +83,9 @@ import type {
   ArtifactRepository,
   CancelAgentDispatch,
   ChangeArtifactAccessSetting,
+  ChangeArtifactReviewMode,
   ChangeArtifactTags,
+  TransferArtifactOwnership,
   ClearCommentThreads,
   CommentRepository,
   CreateAgentDispatch,
@@ -149,6 +152,11 @@ import {
   type GitRepositoryCoordinates,
 } from "../git-history/git-history-mirror.js";
 import {
+  accessSettingSql,
+  restrictedScopeParameters,
+  storedAccessSetting,
+} from "./restricted-access-storage.js";
+import {
   defaultGitHistoryMaximumCopiedFiles,
   type GitHistoryLimits,
 } from "../git-history/git-history-capability.js";
@@ -156,7 +164,9 @@ import {
 const accessSettingSchema = z.enum([
   accessSettings.accountRequired,
   accessSettings.publicLink,
+  accessSettings.restricted,
 ]);
+const reviewModeSchema = z.enum([reviewModes.annotate, reviewModes.interact]);
 const dispositionSchema = z.enum([
   fileDispositions.attachment,
   fileDispositions.inline,
@@ -169,6 +179,7 @@ const routingModeSchema = z.enum([routingModes.static, routingModes.spa]);
 const artifactActionKindSchema = z.enum([
   artifactActionKinds.capture,
   artifactActionKinds.changeAccess,
+  artifactActionKinds.changeReviewMode,
   artifactActionKinds.changeTags,
   artifactActionKinds.commentCreate,
   artifactActionKinds.commentDelete,
@@ -197,6 +208,7 @@ const sourceBindingRowSchema = z.object({
   projectId: z.string(),
 });
 const publishedRowSchema = z.object({
+  reviewMode: reviewModeSchema,
   accessSetting: accessSettingSchema,
   artifactCreatedAt: z.string(),
   artifactDeletedAt: z.string().nullable(),
@@ -206,6 +218,7 @@ const publishedRowSchema = z.object({
   currentVersionId: z.string(),
   entryPath: z.string(),
   manifestDigest: z.string(),
+  ownerPrincipalId: z.string().nullable(),
   publisherPrincipalId: z.string(),
   projectId: z.string(),
   routingMode: routingModeSchema,
@@ -225,11 +238,13 @@ const contentBootstrapRowSchema = z.object({
 });
 const contentSessionRowSchema = contentBootstrapRowSchema;
 const idempotencyRowSchema = z.object({
+  reviewMode: reviewModeSchema,
   accessSetting: accessSettingSchema.nullable(),
   artifactId: z.string(),
   inputDigest: z.string(),
   operation: z.enum([
     "change_access",
+    "change_review_mode",
     "change_tags",
     "delete",
     "publish",
@@ -250,8 +265,10 @@ const artifactActionRowSchema = z.object({
   versionId: z.string(),
 });
 const artifactRowSchema = z.object({
+  reviewMode: reviewModeSchema,
   accessSetting: accessSettingSchema,
   createdAt: z.string(),
+  ownerPrincipalId: z.string().nullable(),
   currentVersionId: z.string(),
   deletedAt: z.string().nullable(),
   id: z.string(),
@@ -292,6 +309,7 @@ const versionContentRowSchema = z.object({
   disposition: dispositionSchema,
   isCurrent: z.union([z.literal(0), z.literal(1)]).transform((value) => value === 1),
   mediaType: z.string(),
+  ownerPrincipalId: z.string().nullable(),
   path: z.string(),
   projectId: z.string(),
   sha256: z.string(),
@@ -696,6 +714,7 @@ export class SqliteArtifactRepository implements
           WHERE version.project_id = ?
             AND artifact.project_id = ?
             AND artifact.deleted_at IS NULL
+            AND artifact.restricted = 0
         ), version_totals AS (
           SELECT active.id,
             COALESCE(SUM(entry.size), 0) AS totalBytes,
@@ -708,7 +727,8 @@ export class SqliteArtifactRepository implements
         )
         SELECT
           (SELECT COUNT(*) FROM artifacts
-            WHERE project_id = ? AND deleted_at IS NULL) AS repositories,
+            WHERE project_id = ? AND deleted_at IS NULL
+              AND restricted = 0) AS repositories,
           (SELECT COUNT(*) FROM active_versions) AS versions,
           COALESCE(SUM(CASE
             WHEN eligibleBytes > ? THEN ? ELSE eligibleBytes
@@ -794,6 +814,7 @@ export class SqliteArtifactRepository implements
             AND mapping.version_id = version.id
             AND mapping.status = 'recorded'
           WHERE version.project_id = ? AND artifact.deleted_at IS NULL
+            AND artifact.restricted = 0
             AND mapping.version_id IS NULL
           ORDER BY version.artifact_id, version.number
         `).all(this.#installationId, setting.projectId));
@@ -829,6 +850,7 @@ export class SqliteArtifactRepository implements
         WHERE installation_id = ? AND state = 'claimed'
           AND lease_expires_at <= ?
       `).run(now, now, this.#installationId, now);
+      this.#withholdRestrictedMirrorJobs(now);
       const row = this.#database.prepare(`
         SELECT job.id, job.project_id AS projectId,
           job.artifact_id AS artifactId, job.version_id AS versionId,
@@ -998,7 +1020,8 @@ export class SqliteArtifactRepository implements
             JOIN git_history_jobs job
               ON job.installation_id = ? AND job.id = ?
             WHERE artifact.project_id = ? AND artifact.id = ?
-              AND artifact.deleted_at IS NULL AND job.state = 'claimed'
+              AND artifact.deleted_at IS NULL AND artifact.restricted = 0
+              AND job.state = 'claimed'
           ) AS eligible
         `).get(
           this.#installationId,
@@ -1326,17 +1349,21 @@ export class SqliteArtifactRepository implements
     this.#database
       .prepare(
         `INSERT INTO artifacts (
-          id, project_id, name, search_name, access_setting,
-          current_version_id, created_at, deleted_at,
-          source_path, source_fingerprint, source_status, source_verified_at
-        ) VALUES (?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?, ?)`,
+          id, project_id, name, search_name, access_setting, restricted,
+          review_mode, owner_principal_id, current_version_id, created_at,
+          deleted_at, source_path, source_fingerprint, source_status,
+          source_verified_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?, ?, ?, ?)`,
       )
       .run(
         command.artifactId,
         command.projectId,
         command.name,
         normalizeArtifactSearchText(command.name),
-        command.accessSetting,
+        storedAccessSetting(command.accessSetting).accessSetting,
+        storedAccessSetting(command.accessSetting).restricted ? 1 : 0,
+        command.reviewMode ?? reviewModes.annotate,
+        command.principalId,
         command.createdAt,
         binding === null ? null : binding.path,
         binding === null ? null : binding.fingerprint,
@@ -1596,20 +1623,33 @@ export class SqliteArtifactRepository implements
           artifact,
           command.expectedCurrentVersionId,
         );
+        if (artifact.accessSetting !== command.expectedAccessSetting) {
+          throw changedDuringManagement();
+        }
+        const stored = storedAccessSetting(command.accessSetting);
         const update = this.#database
           .prepare(
             `UPDATE artifacts
-             SET access_setting = ?
+             SET access_setting = ?, restricted = ?
              WHERE project_id = ? AND id = ? AND current_version_id = ? AND deleted_at IS NULL`,
           )
           .run(
-            command.accessSetting,
+            stored.accessSetting,
+            stored.restricted ? 1 : 0,
             command.projectId,
             command.artifactId,
             command.expectedCurrentVersionId,
           );
         if (update.changes !== 1) {
           throw changedDuringManagement();
+        }
+        if (stored.restricted) {
+          this.#revokeContentAccessExceptOwner(artifact);
+          this.#withdrawGitHistoryMirror(
+            command.projectId,
+            command.artifactId,
+            command.createdAt,
+          );
         }
         this.#insertAction(
           command.projectId,
@@ -1637,6 +1677,138 @@ export class SqliteArtifactRepository implements
           command.expectedCurrentVersionId,
           command.accessSetting,
           false,
+        );
+      }),
+    );
+  }
+
+  transferOwnership(command: TransferArtifactOwnership): Promise<ArtifactState> {
+    return Promise.resolve().then(() =>
+      this.#transaction(() => {
+        const replayed = this.#findIdempotentManagementResult(
+          command.projectId,
+          "change_access",
+          command.idempotencyKey,
+          command.inputDigest,
+        );
+        if (replayed !== null) return replayed;
+        const artifact = this.#readArtifact(command.projectId, command.artifactId);
+        this.#assertExpectedCurrentVersion(
+          artifact,
+          command.expectedCurrentVersionId,
+        );
+        const update = this.#database
+          .prepare(
+            `UPDATE artifacts SET owner_principal_id = ?
+             WHERE project_id = ? AND id = ? AND current_version_id = ? AND deleted_at IS NULL`,
+          )
+          .run(
+            command.ownerPrincipalId,
+            command.projectId,
+            command.artifactId,
+            command.expectedCurrentVersionId,
+          );
+        if (update.changes !== 1) {
+          throw changedDuringManagement();
+        }
+        if (artifact.accessSetting === accessSettings.restricted) {
+          // The previous owner's open content stops serving at once.
+          this.#revokeContentAccessExceptOwner({
+            ...artifact,
+            ownerPrincipalId: command.ownerPrincipalId,
+          });
+        }
+        this.#insertAction(
+          command.projectId,
+          command.artifactId,
+          command.expectedCurrentVersionId,
+          command.idempotencyKey,
+          command.createdAt,
+          "change_access",
+          command.principalId,
+          command.authorizedByPrincipalId,
+        );
+        this.#insertIdempotency(
+          command.projectId,
+          command.idempotencyKey,
+          command.inputDigest,
+          command.artifactId,
+          command.expectedCurrentVersionId,
+          command.createdAt,
+          "change_access",
+          artifact.accessSetting,
+        );
+        return this.#readArtifactState(
+          command.projectId,
+          command.artifactId,
+          command.expectedCurrentVersionId,
+          artifact.accessSetting,
+          false,
+        );
+      }),
+    );
+  }
+
+  changeReviewMode(
+    command: ChangeArtifactReviewMode,
+  ): Promise<ArtifactState> {
+    return Promise.resolve().then(() =>
+      this.#transaction(() => {
+        const replayed = this.#findIdempotentManagementResult(
+          command.projectId,
+          "change_review_mode",
+          command.idempotencyKey,
+          command.inputDigest,
+        );
+        if (replayed !== null) return replayed;
+        const artifact = this.#readArtifact(command.projectId, command.artifactId);
+        this.#assertExpectedCurrentVersion(
+          artifact,
+          command.expectedCurrentVersionId,
+        );
+        const update = this.#database
+          .prepare(
+            `UPDATE artifacts
+             SET review_mode = ?
+             WHERE project_id = ? AND id = ? AND current_version_id = ? AND deleted_at IS NULL`,
+          )
+          .run(
+            command.reviewMode,
+            command.projectId,
+            command.artifactId,
+            command.expectedCurrentVersionId,
+          );
+        if (update.changes !== 1) {
+          throw changedDuringManagement();
+        }
+        this.#insertAction(
+          command.projectId,
+          command.artifactId,
+          command.expectedCurrentVersionId,
+          command.idempotencyKey,
+          command.createdAt,
+          "change_review_mode",
+          command.principalId,
+          command.authorizedByPrincipalId,
+        );
+        this.#insertIdempotency(
+          command.projectId,
+          command.idempotencyKey,
+          command.inputDigest,
+          command.artifactId,
+          command.expectedCurrentVersionId,
+          command.createdAt,
+          "change_review_mode",
+          artifact.accessSetting,
+        );
+        return this.#readArtifactState(
+          command.projectId,
+          command.artifactId,
+          command.expectedCurrentVersionId,
+          artifact.accessSetting,
+          false,
+          null,
+          command.reviewMode,
         );
       }),
     );
@@ -1869,7 +2041,9 @@ export class SqliteArtifactRepository implements
               id,
               project_id AS projectId,
               name,
-              access_setting AS accessSetting,
+              review_mode AS reviewMode,
+              ${accessSettingSql()} AS accessSetting,
+              owner_principal_id AS ownerPrincipalId,
               current_version_id AS currentVersionId,
               created_at AS createdAt,
               deleted_at AS deletedAt,
@@ -1886,6 +2060,7 @@ export class SqliteArtifactRepository implements
             FROM artifacts
             WHERE project_id = ?
               AND deleted_at IS NULL
+              AND (restricted = 0 OR ? = 1 OR owner_principal_id = ?)
               AND (
                 ? IS NULL
                 OR instr(search_name, ?) > 0
@@ -1910,6 +2085,7 @@ export class SqliteArtifactRepository implements
         )
         .all(
           command.projectId,
+          ...restrictedScopeParameters(command.restrictedScope),
           command.search ?? null,
           command.search ?? null,
           command.search ?? null,
@@ -1937,7 +2113,9 @@ export class SqliteArtifactRepository implements
             artifact.id AS artifactId,
             artifact.project_id AS projectId,
             artifact.name AS artifactName,
+            artifact.review_mode AS reviewMode,
             artifact.access_setting AS accessSetting,
+            artifact.owner_principal_id AS ownerPrincipalId,
             artifact.current_version_id AS currentVersionId,
             artifact.created_at AS artifactCreatedAt,
             artifact.deleted_at AS artifactDeletedAt,
@@ -1979,11 +2157,13 @@ export class SqliteArtifactRepository implements
       const parsedRows = z.array(publicLinkInventoryRowSchema).parse(rows);
       const artifacts = this.#withTagsForArtifacts(parsedRows.map((row) => ({
         accessSetting: row.accessSetting,
+        reviewMode: row.reviewMode,
         createdAt: row.artifactCreatedAt,
         currentVersionId: row.currentVersionId,
         deletedAt: row.artifactDeletedAt,
         id: row.artifactId,
         name: row.artifactName,
+        ownerPrincipalId: row.ownerPrincipalId,
         projectId: row.projectId,
       })));
       return publicLinkPageFromRows(parsedRows, artifacts, command.limit);
@@ -2121,8 +2301,10 @@ export class SqliteArtifactRepository implements
       const row = this.#database
         .prepare(
           `SELECT
-            a.access_setting AS accessSetting,
+            a.review_mode AS reviewMode,
+            ${accessSettingSql("a")} AS accessSetting,
             a.id AS artifactId,
+            a.owner_principal_id AS ownerPrincipalId,
             a.project_id AS projectId,
             v.content_token AS contentToken,
             v.id AS versionId,
@@ -2170,6 +2352,7 @@ export class SqliteArtifactRepository implements
         contentToken: parsed.contentToken,
         entry,
         isCurrent: parsed.isCurrent,
+        ownerPrincipalId: parsed.ownerPrincipalId,
         projectId: parsed.projectId,
         versionId: parsed.versionId,
       };
@@ -2562,14 +2745,15 @@ export class SqliteArtifactRepository implements
 
   #findIdempotentManagementResult(
     projectId: string,
-    operation: "change_access" | "restore",
+    operation: "change_access" | "change_review_mode" | "restore",
     idempotencyKey: string,
     inputDigest: string,
   ): ArtifactState | null {
     const row = this.#database
       .prepare(
         `SELECT
-          access_setting AS accessSetting,
+          review_mode AS reviewMode,
+          ${accessSettingSql()} AS accessSetting,
           artifact_id AS artifactId,
           input_digest AS inputDigest,
           operation,
@@ -2596,6 +2780,8 @@ export class SqliteArtifactRepository implements
       parsed.versionId,
       parsed.accessSetting,
       true,
+      null,
+      parsed.reviewMode,
     );
   }
 
@@ -2607,7 +2793,8 @@ export class SqliteArtifactRepository implements
     const row = this.#database
       .prepare(
         `SELECT
-          access_setting AS accessSetting,
+          review_mode AS reviewMode,
+          ${accessSettingSql()} AS accessSetting,
           artifact_id AS artifactId,
           input_digest AS inputDigest,
           operation,
@@ -2638,6 +2825,7 @@ export class SqliteArtifactRepository implements
       parsed.accessSetting,
       true,
       tags,
+      parsed.reviewMode,
     );
   }
 
@@ -2649,7 +2837,8 @@ export class SqliteArtifactRepository implements
     const row = this.#database
       .prepare(
         `SELECT
-          access_setting AS accessSetting,
+          review_mode AS reviewMode,
+          ${accessSettingSql()} AS accessSetting,
           artifact_id AS artifactId,
           input_digest AS inputDigest,
           operation,
@@ -2684,7 +2873,9 @@ export class SqliteArtifactRepository implements
           id,
           project_id AS projectId,
           name,
-          access_setting AS accessSetting,
+          review_mode AS reviewMode,
+          ${accessSettingSql()} AS accessSetting,
+          owner_principal_id AS ownerPrincipalId,
           current_version_id AS currentVersionId,
           created_at AS createdAt,
           deleted_at AS deletedAt
@@ -2706,7 +2897,9 @@ export class SqliteArtifactRepository implements
           id,
           project_id AS projectId,
           name,
-          access_setting AS accessSetting,
+          review_mode AS reviewMode,
+          ${accessSettingSql()} AS accessSetting,
+          owner_principal_id AS ownerPrincipalId,
           current_version_id AS currentVersionId,
           created_at AS createdAt,
           deleted_at AS deletedAt
@@ -2800,6 +2993,7 @@ export class SqliteArtifactRepository implements
     accessSetting: ArtifactRecord["accessSetting"],
     replayed: boolean,
     tags: readonly string[] | null = null,
+    reviewMode: ArtifactRecord["reviewMode"] | null = null,
   ): ArtifactState {
     const artifact = this.#readArtifact(projectId, artifactId);
     const version = this.#readVersionOrNull(projectId, versionId, artifactId);
@@ -2812,6 +3006,7 @@ export class SqliteArtifactRepository implements
         accessSetting,
         currentVersionId: versionId,
         tags: tags ?? artifact.tags,
+        reviewMode: reviewMode ?? artifact.reviewMode,
       },
       replayed,
       version,
@@ -2891,7 +3086,8 @@ export class SqliteArtifactRepository implements
     const row = this.#database
       .prepare(
         `SELECT
-          access_setting AS accessSetting,
+          review_mode AS reviewMode,
+          ${accessSettingSql()} AS accessSetting,
           artifact_id AS artifactId,
           input_digest AS inputDigest,
           operation,
@@ -2908,7 +3104,8 @@ export class SqliteArtifactRepository implements
         message: "The idempotency key was already used with different input.",
       });
     }
-    return this.#readPublishedVersion(projectId, parsed.versionId, true);
+    const published = this.#readPublishedVersion(projectId, parsed.versionId, true);
+    return {...published, artifact: {...published.artifact, reviewMode: parsed.reviewMode}};
   }
 
   #insertAction(
@@ -3010,6 +3207,7 @@ export class SqliteArtifactRepository implements
     createdAt: string,
     operation:
       | "change_access"
+      | "change_review_mode"
       | "change_tags"
       | "delete"
       | "publish"
@@ -3021,8 +3219,10 @@ export class SqliteArtifactRepository implements
       .prepare(
         `INSERT INTO idempotency_records (
           project_id, idempotency_key, input_digest, artifact_id, version_id,
-          operation, access_setting, tags_json, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          operation, access_setting, restricted, tags_json, created_at,
+          review_mode
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+          (SELECT review_mode FROM artifacts WHERE id = ?))`,
       )
       .run(
         projectId,
@@ -3031,9 +3231,15 @@ export class SqliteArtifactRepository implements
         artifactId,
         versionId,
         operation,
-        accessSetting,
+        accessSetting === null
+          ? null
+          : storedAccessSetting(accessSetting).accessSetting,
+        accessSetting !== null && storedAccessSetting(accessSetting).restricted
+          ? 1
+          : 0,
         tagsJson,
         createdAt,
+        artifactId,
       );
   }
 
@@ -3102,7 +3308,11 @@ export class SqliteArtifactRepository implements
         storage_budget_bytes AS storageBudgetBytes
       FROM git_history_project_settings
       WHERE installation_id = ? AND project_id = ? AND enabled = 1
-    `).get(this.#installationId, projectId) ?? null);
+        AND NOT EXISTS (
+          SELECT 1 FROM artifacts
+          WHERE project_id = ? AND id = ? AND restricted = 1
+        )
+    `).get(this.#installationId, projectId, projectId, artifactId) ?? null);
     if (setting === null) return;
     this.#insertMirrorJob(projectId, artifactId, versionId, createdAt, {
       fileCopyBytes: setting.fileCopyBytes,
@@ -3145,6 +3355,40 @@ export class SqliteArtifactRepository implements
       createdAt,
       createdAt,
     );
+  }
+
+  /**
+   * Stop mirroring a restricted artifact: retire its queued mirror jobs and
+   * queue deletion of any repository already pushed. A job already claimed
+   * finds the artifact ineligible at completion and deletes the repository.
+   */
+  #withdrawGitHistoryMirror(
+    projectId: string,
+    artifactId: string,
+    createdAt: string,
+  ): void {
+    this.#database.prepare(`
+      UPDATE git_history_jobs SET state = 'done', lease_expires_at = NULL,
+        last_error = 'artifact_restricted', updated_at = ?
+      WHERE installation_id = ? AND project_id = ? AND artifact_id = ?
+        AND kind = 'mirror-version' AND state = 'queued'
+    `).run(createdAt, this.#installationId, projectId, artifactId);
+    this.#queueGitHistoryDeletionIfPresent(projectId, artifactId, createdAt);
+  }
+
+  /** Retire queued mirror jobs whose artifact has become restricted. */
+  #withholdRestrictedMirrorJobs(now: string): void {
+    this.#database.prepare(`
+      UPDATE git_history_jobs SET state = 'done', lease_expires_at = NULL,
+        last_error = 'artifact_restricted', updated_at = ?
+      WHERE installation_id = ? AND kind = 'mirror-version' AND state = 'queued'
+        AND EXISTS (
+          SELECT 1 FROM artifacts artifact
+          WHERE artifact.project_id = git_history_jobs.project_id
+            AND artifact.id = git_history_jobs.artifact_id
+            AND artifact.restricted = 1
+        )
+    `).run(now, this.#installationId);
   }
 
   #queueGitHistoryDeletionIfPresent(
@@ -3897,17 +4141,22 @@ export class SqliteArtifactRepository implements
         // the same transaction that stamps the markers, so two concurrent
         // sends can never double-book a thread and a rejected bundle leaves
         // no partial markers behind.
+        // A thread of a restricted artifact the sender cannot see counts as missing.
         const checkThread = this.#database.prepare(
-          `SELECT id AS id, state AS state, dispatch_id AS dispatchId
-           FROM comment_threads
-           WHERE id = ? AND installation_id = ? AND project_id = ?`,
+          `SELECT thread.id AS id, thread.state AS state, thread.dispatch_id AS dispatchId
+           FROM comment_threads thread
+           JOIN artifacts artifact ON artifact.id = thread.artifact_id
+           WHERE thread.id = ? AND thread.installation_id = ? AND thread.project_id = ?
+             AND (artifact.restricted = 0 OR ? = 1 OR artifact.owner_principal_id = ?)`,
         );
+        const restrictedScope = restrictedScopeParameters(command.restrictedScope);
         for (const threadId of command.threadIds) {
           const row = dispatchThreadCheckRowSchema.nullable().parse(
             checkThread.get(
               threadId,
               command.installationId,
               command.projectId,
+              ...restrictedScope,
             ) ?? null,
           );
           if (row === null) {
@@ -4919,6 +5168,7 @@ export class SqliteArtifactRepository implements
     this.#addIdempotencyOperationColumnsIfMissing();
     this.#addTagIdempotencyOperationIfMissing();
     this.#addProjectScopeIfMissing(installationId);
+    this.#addArtifactReviewModeIfMissing();
     if (previousSchemaVersion < 12) {
       this.#addArtifactSearchNameIfMissing();
     }
@@ -4929,11 +5179,101 @@ export class SqliteArtifactRepository implements
     this.#addSourceBindingColumnsIfMissing();
     this.#addGitHistoryMirrorTablesIfMissing();
     this.#addStagedUploadGrantIfMissing();
+    this.#addArtifactOwnerIfMissing();
     this.#database.exec(`
       CREATE INDEX IF NOT EXISTS projects_active_created
         ON projects (archived_at, created_at, id);
     `);
     this.#database.exec(`PRAGMA user_version = ${requiredSqliteSchemaVersion};`);
+  }
+
+  /** End every content session and bootstrap of an artifact not held by its owner. */
+  #revokeContentAccessExceptOwner(artifact: ArtifactRecord): void {
+    for (const table of ["content_sessions", "content_bootstraps"] as const) {
+      this.#database
+        .prepare(
+          `DELETE FROM ${table}
+           WHERE project_id = ? AND artifact_id = ?
+             AND (? IS NULL OR principal_id <> ?)`,
+        )
+        .run(
+          artifact.projectId,
+          artifact.id,
+          artifact.ownerPrincipalId,
+          artifact.ownerPrincipalId,
+        );
+    }
+  }
+
+  /** Record artifact owners and the restricted flag, backfilling owners from version 1. */
+  #addArtifactOwnerIfMissing(): void {
+    const artifactColumns = this.#tableColumns("artifacts");
+    if (!artifactColumns.includes("owner_principal_id")) {
+      this.#database.exec(
+        "ALTER TABLE artifacts ADD COLUMN owner_principal_id TEXT",
+      );
+    }
+    if (!artifactColumns.includes("restricted")) {
+      this.#database.exec(
+        "ALTER TABLE artifacts ADD COLUMN restricted INTEGER NOT NULL DEFAULT 0 CHECK (restricted IN (0, 1))",
+      );
+    }
+    if (!this.#tableColumns("idempotency_records").includes("restricted")) {
+      this.#database.exec(
+        "ALTER TABLE idempotency_records ADD COLUMN restricted INTEGER NOT NULL DEFAULT 0 CHECK (restricted IN (0, 1))",
+      );
+    }
+    this.#database.exec(`
+      UPDATE artifacts
+      SET owner_principal_id = (
+        SELECT versions.publisher_principal_id FROM versions
+        WHERE versions.artifact_id = artifacts.id AND versions.number = 1
+      )
+      WHERE owner_principal_id IS NULL;
+      CREATE INDEX IF NOT EXISTS artifacts_project_owner_active_created
+        ON artifacts (project_id, owner_principal_id, deleted_at, created_at, id);
+    `);
+  }
+
+  #addArtifactReviewModeIfMissing(): void {
+    const table = z.object({sql: z.string()}).parse(this.#database.prepare(
+      "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'idempotency_records'",
+    ).get());
+    if (this.#tableColumns("artifacts").includes("review_mode") &&
+      this.#tableColumns("idempotency_records").includes("review_mode") &&
+      table.sql.includes("'change_review_mode'")) return;
+    this.#transaction(() => {
+      if (!this.#tableColumns("artifacts").includes("review_mode")) {
+        this.#database.exec("ALTER TABLE artifacts ADD COLUMN review_mode TEXT NOT NULL DEFAULT 'annotate' CHECK (review_mode IN ('annotate', 'interact'))");
+      }
+      const savedMode = this.#tableColumns("idempotency_records").includes("review_mode")
+        ? "review_mode" : "'annotate'";
+      const triggers = z.array(z.object({sql: z.string()})).parse(
+        this.#database.prepare("SELECT sql FROM sqlite_schema WHERE type = 'trigger' AND tbl_name = 'idempotency_records'").all(),
+      );
+      this.#database.exec(`
+        CREATE TABLE idempotency_records_review_mode (
+          project_id TEXT NOT NULL REFERENCES projects(id),
+          idempotency_key TEXT NOT NULL,
+          input_digest TEXT NOT NULL,
+          artifact_id TEXT NOT NULL REFERENCES artifacts(id),
+          version_id TEXT NOT NULL REFERENCES versions(id),
+          operation TEXT NOT NULL DEFAULT 'publish' CHECK (operation IN ('publish', 'restore', 'change_access', 'change_review_mode', 'change_tags', 'delete')),
+          access_setting TEXT CHECK (access_setting IS NULL OR access_setting IN ('account_required', 'public_link')),
+          tags_json TEXT,
+          created_at TEXT NOT NULL,
+          review_mode TEXT NOT NULL DEFAULT 'annotate' CHECK (review_mode IN ('annotate', 'interact')),
+          PRIMARY KEY (project_id, idempotency_key)
+        ) STRICT;
+        INSERT INTO idempotency_records_review_mode
+          SELECT project_id, idempotency_key, input_digest, artifact_id, version_id,
+            operation, access_setting, tags_json, created_at, ${savedMode}
+          FROM idempotency_records;
+        DROP TABLE idempotency_records;
+        ALTER TABLE idempotency_records_review_mode RENAME TO idempotency_records;
+      `);
+      for (const trigger of triggers) this.#database.exec(trigger.sql);
+    });
   }
 
   /** Give staged uploads a nullable grant digest; older uploads keep none. */
@@ -5620,7 +5960,9 @@ export class SqliteArtifactRepository implements
           a.id AS artifactId,
           a.project_id AS projectId,
           a.name AS artifactName,
-          a.access_setting AS accessSetting,
+          a.review_mode AS reviewMode,
+          ${accessSettingSql("a")} AS accessSetting,
+          a.owner_principal_id AS ownerPrincipalId,
           a.current_version_id AS currentVersionId,
           a.created_at AS artifactCreatedAt,
           a.deleted_at AS artifactDeletedAt,
@@ -5640,11 +5982,13 @@ export class SqliteArtifactRepository implements
     const parsed = publishedRowSchema.parse(row);
     const artifact: ArtifactRecord = {
       accessSetting: parsed.accessSetting,
+      reviewMode: parsed.reviewMode,
       createdAt: parsed.artifactCreatedAt,
       currentVersionId: parsed.currentVersionId,
       deletedAt: parsed.artifactDeletedAt,
       id: parsed.artifactId,
       name: parsed.artifactName,
+      ownerPrincipalId: parsed.ownerPrincipalId,
       projectId: parsed.projectId,
       tags: this.#readTags(parsed.artifactId),
     };

@@ -61,8 +61,36 @@ const themeTokensSchema = z.record(
   z.string().max(256),
 );
 
+const targetKeySchema = z.string().min(1).max(64);
+
+/** A page can suggest targets. The trusted shell alone supplies the file,
+ * version, author and body and decides when to submit a comment. */
+const selectionSchema = z.object({
+  anchor: reviewAnchorSchema,
+  // Only a hint for the private draft digest. A position is never an anchor.
+  draftPositions: z.array(z.string().min(1).max(1_024).nullable()).max(17).optional(),
+  keys: z.array(targetKeySchema).max(17),
+  label: z.string().max(64).optional(),
+  serial: z.number().int().positive(),
+}).strict().refine(({anchor, draftPositions, keys}) => {
+  const extra = anchor.htmlAdditionalTargets?.length ?? 0;
+  return (keys.length === extra + 1 || (keys.length === 0 && extra === 0))
+    && (draftPositions === undefined || draftPositions.length === keys.length)
+    && new Set(keys).size === keys.length
+    && (anchor.htmlAnchor !== null || anchor.originalText.trim() !== "");
+});
+
+export type ReviewSelection = z.infer<typeof selectionSchema>;
+
 /** Every message the host is allowed to send into the review frame. */
 export const hostMessageSchema = z.discriminatedUnion("type", [
+  z.object({
+    action: z.enum(["clear", "flash", "remove", "pick", "stop"]),
+    key: targetKeySchema.optional(),
+    serial: z.number().int().positive(),
+    type: z.literal("as-review-edit-selection"),
+    v: versionSchema,
+  }).strict(),
   z.object({
     annotateModeActive: z.boolean().optional(),
     annotations: z.array(reviewAnnotationSchema),
@@ -70,6 +98,8 @@ export const hostMessageSchema = z.discriminatedUnion("type", [
     entryPath: z.string(),
     html: z.string(),
     isLight: z.boolean(),
+    /** A generated Markdown document whose link clicks the frame relays. */
+    linkRelay: z.boolean().optional(),
     readOnly: z.boolean(),
     themeTokens: themeTokensSchema,
     type: z.literal("as-review-init"),
@@ -104,6 +134,33 @@ export type ReviewAnchor = z.infer<typeof reviewAnchorSchema>;
 export type ReviewInit = Extract<HostMessage, {type: "as-review-init"}>;
 export type ReviewTheme = Extract<HostMessage, {type: "as-review-theme"}>;
 
+/**
+ * A link click inside a generated Markdown document: an ordinary web or mail
+ * address to open in a new tab, or another file in the same version.
+ */
+export const reviewLinkSchema = z.discriminatedUnion("kind", [
+  z.object({
+    href: z.string().max(4096).refine(isOpenableUrl),
+    kind: z.literal("external"),
+  }).strict(),
+  z.object({
+    kind: z.literal("path"),
+    path: z.string().min(1).max(1024),
+  }).strict(),
+]);
+
+export type ReviewLink = z.infer<typeof reviewLinkSchema>;
+
+/** Only absolute http, https, and mailto addresses may leave the sandbox. */
+export function isOpenableUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" || url.protocol === "http:" || url.protocol === "mailto:";
+  } catch {
+    return false;
+  }
+}
+
 /** Every message the review frame sends back to the host. */
 export const frameMessageSchema = z.discriminatedUnion("type", [
   z.object({
@@ -111,12 +168,10 @@ export const frameMessageSchema = z.discriminatedUnion("type", [
     v: versionSchema,
   }),
   z.object({
-    anchor: optionalAnchorSchema,
-    body: z.string(),
-    originalText: z.string(),
-    type: z.literal("as-review-submit"),
+    selection: selectionSchema.nullable(),
+    type: z.literal("as-review-selection"),
     v: versionSchema,
-  }),
+  }).strict(),
   z.object({
     threadId: z.string().nullable(),
     type: z.literal("as-review-select"),
@@ -130,6 +185,11 @@ export const frameMessageSchema = z.discriminatedUnion("type", [
   z.object({
     threadIds: z.array(z.string()),
     type: z.literal("as-review-unanchored"),
+    v: versionSchema,
+  }),
+  z.object({
+    link: reviewLinkSchema,
+    type: z.literal("as-review-open-link"),
     v: versionSchema,
   }),
 ]);

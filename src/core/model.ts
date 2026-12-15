@@ -5,14 +5,24 @@ import type {PrincipalKind} from "./identity.js";
 export const accessSettings = {
   accountRequired: "account_required",
   publicLink: "public_link",
+  /** Visible only to the artifact's owner and installation administrators. */
+  restricted: "restricted",
 } as const;
 
 export type AccessSetting = (typeof accessSettings)[keyof typeof accessSettings];
+
+export const reviewModes = {
+  annotate: "annotate",
+  interact: "interact",
+} as const;
+
+export type ReviewMode = (typeof reviewModes)[keyof typeof reviewModes];
 
 /** Artifact mutation kinds persisted in the standalone action history. */
 export const artifactActionKinds = {
   capture: "capture",
   changeAccess: "change_access",
+  changeReviewMode: "change_review_mode",
   changeTags: "change_tags",
   commentCreate: "comment_create",
   commentDelete: "comment_delete",
@@ -70,8 +80,11 @@ export interface ProjectRecord {
 }
 
 export interface ArtifactRecord {
+  readonly reviewMode: ReviewMode;
   readonly accessSetting: AccessSetting;
   readonly createdAt: string;
+  /** Principal that created the artifact; null only when no creator was recorded. */
+  readonly ownerPrincipalId: string | null;
   readonly currentVersionId: string;
   readonly deletedAt: string | null;
   readonly id: string;
@@ -209,6 +222,8 @@ export interface VersionContent {
   readonly contentToken: string;
   readonly entry: ManifestEntry;
   readonly isCurrent: boolean;
+  /** The artifact's owner, so a restricted read can be checked per request. */
+  readonly ownerPrincipalId: string | null;
   readonly projectId: string;
   readonly versionId: string;
 }

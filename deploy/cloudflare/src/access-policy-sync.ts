@@ -70,6 +70,7 @@ export function withAccessPolicySync(
     hasMembers: (...args) => repository.hasMembers(...args),
     findMember: (...args) => repository.findMember(...args),
     findMemberByEmail: (...args) => repository.findMemberByEmail(...args),
+    findMemberByExternalIdentity: (...args) => repository.findMemberByExternalIdentity(...args),
     consumeLoginAttempt: (...args) => repository.consumeLoginAttempt(...args),
     createLoginAttempt: (...args) => repository.createLoginAttempt(...args),
     listMembers: (...args) => repository.listMembers(...args),

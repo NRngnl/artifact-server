@@ -64,11 +64,6 @@ export interface IdentityRepository {
     installationId: string,
     email: string,
   ): Promise<InstallationMember | null>;
-  /** Find a member by email regardless of status (active or inactive). */
-  findMemberByEmail(
-    installationId: string,
-    email: string,
-  ): Promise<InstallationMember | null>;
   findActiveMemberByExternalIdentity(
     installationId: string,
     provider: string,
@@ -86,6 +81,17 @@ export interface IdentityRepository {
   findMember(
     installationId: string,
     memberId: string,
+  ): Promise<InstallationMember | null>;
+  /** Find an admitted email, including inactive members. */
+  findMemberByEmail(
+    installationId: string,
+    email: string,
+  ): Promise<InstallationMember | null>;
+  /** Find a bound subject, including inactive members. */
+  findMemberByExternalIdentity(
+    installationId: string,
+    provider: string,
+    subject: string,
   ): Promise<InstallationMember | null>;
   hasMembers(installationId: string): Promise<boolean>;
   listApiKeys(installationId: string): Promise<readonly ManagedApiKey[]>;

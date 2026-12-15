@@ -10,7 +10,7 @@ import {exportJWK, generateKeyPair, SignJWT, type JWTPayload} from "jose";
 import {afterEach, beforeEach, describe, expect, test, vi} from "vitest";
 import {z} from "zod";
 
-import {accessBrowserLogin} from "../../deploy/cloudflare/src/access-browser-login.js";
+import {accessAdmissionPolicy, accessBrowserLogin} from "../../deploy/cloudflare/src/access-browser-login.js";
 import {createAccessJwtGuard} from "../../deploy/cloudflare/src/access-jwt-guard.js";
 import type {ApplicationRuntime} from "../../src/application/application-runtime.js";
 import {browserLoginKinds, privateTeamBrowserAccess} from "../../src/core/browser-access.js";
@@ -69,8 +69,14 @@ describe.each([false, true])("Cloudflare Access browser login (autoAdmit=%s)", (
       ARTIFACT_SERVER_CF_ACCESS_TEAM_DOMAIN: team,
     }, verified);
     if (trustedBrowserLogin === undefined) throw new Error("Access login must be configured");
-    runtime = ManagedRuntime.make(createLocalApplicationLayer({
-      apiToken: Redacted.make(apiToken), autoAdmitExternalMembers: autoAdmit,
+    const admissionPolicy = accessAdmissionPolicy({
+      ARTIFACT_SERVER_AUTO_ADMIT_OIDC_MEMBERS: autoAdmit ? "true" : "false",
+      ARTIFACT_SERVER_CF_ACCESS_LOGIN: "true",
+      ARTIFACT_SERVER_CF_ACCESS_AUDIENCES: `${appAudience},${contentAudience}`,
+      ARTIFACT_SERVER_CF_ACCESS_TEAM_DOMAIN: team,
+    });
+    const adapters: Parameters<typeof createLocalApplicationLayer>[0] = {
+      apiToken: Redacted.make(apiToken),
       blobs: new LocalBlobStore(path.join(directory, "blobs")),
       bootstrapAdministratorEmail: "admin@example.test", clock: new SystemClock(),
       dispatches: repository, externalApiBearerVerifier: null, externalMcpBearerVerifier: null,
@@ -78,7 +84,11 @@ describe.each([false, true])("Cloudflare Access browser login (autoAdmit=%s)", (
       installationId: "access-test", interactiveIdentityProvider: null, localBootstrapCredential: null,
       protectBootstrapAdministrator: false, repository,
       staging: new LocalStagingStore(path.join(directory, "staging")),
-    }));
+    };
+    if (admissionPolicy !== null) {
+      Object.assign(adapters, {externalIdentityAdmissionPolicy: admissionPolicy});
+    }
+    runtime = ManagedRuntime.make(createLocalApplicationLayer(adapters));
     await runtime.context();
     const port = await reserveLoopbackPort();
     origin = `http://127.0.0.1:${port}`;

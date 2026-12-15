@@ -26,6 +26,8 @@ import type {
   McpOAuthResourceConfiguration,
 } from "../../src/http/create-http-app.js";
 import type {Clock} from "../../src/core/ports.js";
+import type {GroupRolePolicy} from "../../src/core/group-role-policy.js";
+import type {ExternalIdentityAdmissionPolicy} from "../../src/core/installation-identity.js";
 import {localOwnerBrowserAccess} from "../../src/core/browser-access.js";
 import type {BrowserAccess} from "../../src/core/browser-access.js";
 import {defaultCompletedRequestLogSampleRate} from
@@ -83,7 +85,6 @@ export async function startTestServer(
   installation: TestInstallation,
   options: {
     readonly applicationOrigin?: string;
-    readonly autoAdmitExternalMembers?: boolean;
     readonly bootstrapAdministratorEmail?: string;
     readonly browserAccess?: BrowserAccess;
     readonly contentDomain?: string;
@@ -94,9 +95,11 @@ export async function startTestServer(
     readonly externalApiBearerVerifier?: BearerCredentialVerifier;
     readonly externalMcpBearerVerifier?: BearerCredentialVerifier;
     readonly externalMcpOAuthVerifier?: ExternalMcpBearerVerifier;
+    readonly externalIdentityAdmissionPolicy?: ExternalIdentityAdmissionPolicy;
     readonly gitHistory?: NodeGitHistoryConfiguration;
     readonly gitHistoryHealthProbe?: GitHistoryProviderHealthProbe;
     readonly gitHistoryProvider?: GitHistoryProvider;
+    readonly groupRolePolicy?: GroupRolePolicy;
     readonly hostname?: string;
     readonly interactiveIdentityProvider?: InteractiveIdentityProvider;
     readonly linkedFiles?: "off" | "on";
@@ -123,17 +126,14 @@ export async function startTestServer(
     port: options.port ?? 0,
   };
   let config: LocalServerConfig = baseConfig;
+  if (options.externalIdentityAdmissionPolicy !== undefined) {
+    config = {...config, externalIdentityAdmissionPolicy: options.externalIdentityAdmissionPolicy};
+  }
   if (options.applicationOrigin !== undefined) {
     config = {...config, applicationOrigin: options.applicationOrigin};
   }
   if (options.clock !== undefined) {
     config = {...config, clock: options.clock};
-  }
-  if (options.autoAdmitExternalMembers !== undefined) {
-    config = {
-      ...config,
-      autoAdmitExternalMembers: options.autoAdmitExternalMembers,
-    };
   }
   if (options.apiOAuthResource !== undefined) {
     config = {...config, apiOAuthResource: options.apiOAuthResource};
@@ -185,6 +185,9 @@ export async function startTestServer(
   }
   if (options.gitHistoryProvider !== undefined) {
     config = {...config, gitHistoryProvider: options.gitHistoryProvider};
+  }
+  if (options.groupRolePolicy !== undefined) {
+    config = {...config, groupRolePolicy: options.groupRolePolicy};
   }
   if (options.hostname !== undefined) {
     config = {...config, hostname: options.hostname};

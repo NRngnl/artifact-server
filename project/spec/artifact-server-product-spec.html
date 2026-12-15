@@ -1836,8 +1836,9 @@
               <div class="feature-copy">
                 <p>
                   HTML opens as a website. Images, PDFs, audio, and video use the browser's normal
-                  controls. Text, JSON, Markdown, and source files open as plain text in the first
-                  release. ZIP archives and unknown file types download. Audio and video support
+                  controls. Text, JSON, and source files open as plain text in the first release.
+                  Markdown keeps its original bytes and also has a formatted preview in Review (see
+                  below). ZIP archives and unknown file types download. Audio and video support
                   byte-range requests so seeking works.
                 </p>
                 <p>
@@ -1849,9 +1850,42 @@
                 </p>
                 <p class="feature-note">
                   The first release does not convert media, generate thumbnails, extract ZIP files,
-                  render Markdown, highlight source code, or ship a custom PDF viewer. Supporting
-                  these file types adds routing, media-type, range-request, and download tests—not a
-                  separate processing service.
+                  convert documents on the server, highlight standalone source files, or ship a
+                  custom PDF viewer. Supporting these file types adds routing, media-type,
+                  range-request, and download tests—not a separate processing service.
+                </p>
+              </div>
+            </article>
+            <article class="feature-row" id="markdown-preview">
+              <h3>Read Markdown as a document</h3>
+              <div class="feature-copy">
+                <p>
+                  A file declared as <code>text/markdown</code> opens in Review with two views of the
+                  same immutable file. Preview shows the formatted document: headings, tables, task
+                  lists, links, images bundled in the same version, highlighted code, and Mermaid
+                  diagrams. Source shows the original text exactly. Download returns the original
+                  bytes. Review comments anchor to the rendered document, exactly as on an HTML page,
+                  and belong to that file and version. The declared media type chooses the viewer;
+                  Review never guesses Markdown from a file name or its contents.
+                </p>
+                <p>
+                  The browser renders the document when someone opens it. Nothing is converted,
+                  stored, or queued on the server, and the stored version never changes. The
+                  rendered document runs in the same opaque-origin review frame as an HTML
+                  artifact, so it cannot reach the application or its credentials. Authored HTML is
+                  shown as text, the finished document is sanitized, links can only open web or
+                  mail addresses in a new tab or another file of the same version, and images load
+                  only from that version. Mermaid runs in its own opaque frame that cannot load
+                  images, fonts, or any network resource; its output is sanitized before it joins
+                  the document.
+                </p>
+                <p class="feature-note">
+                  Review loads the Markdown renderer only when a Markdown file is shown, a code
+                  grammar only when a fence uses that language, and the diagram renderer only when
+                  the document contains a Mermaid diagram. Switching between Preview and Source, or
+                  between light and dark themes, does not render the document again. Preview covers
+                  files up to 1 MiB, 12 diagrams, and 128 highlighted code blocks; anything beyond
+                  those limits stays readable as Source or plain code.
                 </p>
               </div>
             </article>
@@ -1972,7 +2006,7 @@
         <section class="section" id="sharing" aria-labelledby="sharing-title">
           <div class="section-heading">
             <span class="section-label">Sharing</span>
-            <h2 id="sharing-title">One person or team, with two access settings</h2>
+            <h2 id="sharing-title">One person or team, with three access settings</h2>
             <p>
               One Artifact Server installation contains one closed group of people. This is a
               single-organization model without an organization list or organization switcher: the
@@ -1981,6 +2015,12 @@
               the configured company login, which can be WorkOS AuthKit or any OpenID Connect
               provider the team already runs. The product has no public self-sign-up and does not host
               several organizations inside one installation.
+            </p>
+            <p>
+              The installation is the trust boundary for every artifact except a restricted one.
+              A restricted artifact has a narrower boundary: its owner and the installation's
+              administrators. Every artifact read passes one application-layer visibility gate,
+              so a surface added later cannot show a restricted artifact by default.
             </p>
           </div>
 
@@ -2007,7 +2047,27 @@
                   Server and has the unpredictable link can open it. Public links are unlisted and
                   send <code>X-Robots-Tag: noindex, nofollow</code> by default, but that is not an
                   access-control guarantee. The public link opens only the current version. Version
-                  lists, comparisons, and earlier saved versions still require an account.
+                  lists, comparisons, and earlier saved versions still require an account. A public
+                  item also opens at the short address <code>/review/&lt;artifact id&gt;</code>; for an
+                  item that is not public, that address answers exactly as it does for an unknown one.
+                </p>
+              </div>
+            </article>
+            <article class="visibility-card">
+              <span class="visibility-icon" aria-hidden="true">R</span>
+              <div class="visibility-copy">
+                <h3>3. Restricted</h3>
+                <p>
+                  Only the artifact's owner, the person who created it, and the installation's
+                  administrators can find, open, or manage it. Other members and service
+                  principals do not see it anywhere, and every request answers exactly as for an
+                  artifact that does not exist. Only the owner or an administrator can switch an
+                  artifact to or from restricted; the switch ends other people's open content
+                  sessions at once, and every later read re-checks who holds the session. A
+                  restricted artifact never has a public link and is never copied to Git history;
+                  restricting one that was copied deletes the copy. When an owner is deactivated
+                  the artifact stays restricted, and an administrator can hand it to another
+                  member.
                 </p>
               </div>
             </article>
@@ -2056,7 +2116,7 @@
             <details>
               <summary>Who may change an artifact</summary>
               <div class="detail-body">
-                <p>The two access settings control reading. They do not grant permission to publish or administer.</p>
+                <p>The access settings control reading. They do not grant permission to publish or administer. A restricted artifact narrows every row below to its owner and administrators.</p>
                 <div class="table-wrap">
                   <table>
                     <thead><tr><th>Actor</th><th>Read account-required</th><th>Publish</th><th>Change access or delete</th></tr></thead>
@@ -3225,6 +3285,7 @@ artifact_create_upload
 artifact_commit_upload
 artifact_set_visibility
 artifact_set_tags
+artifact_set_review_mode
 artifact_version_list
 artifact_diff
 artifact_restore_version
@@ -3799,7 +3860,7 @@ artifact_delete</code></pre>
                 <li>Saved versions that never change, plus the ability to restore an earlier one.</li>
                 <li>File and text comparisons between any two saved versions.</li>
                 <li>Optional private Git handoff, off by default and selected by explicit installation configuration.</li>
-                <li>Exactly two access settings: account required and public link.</li>
+                <li>Three access settings: account required, public link, and restricted to the owner and administrators. See decision 0035.</li>
                 <li>Browser access, MCP, the Artifact Server command-line program, and normal web requests from software.</li>
                 <li>An optional connection from one Artifact Server installation to one Plannotator organization, including signed operation requests and temporary browser sessions.</li>
                 <li>An explicit Plannotator review response that may add a credential-free review bridge without changing the stored artifact.</li>
@@ -3814,7 +3875,7 @@ artifact_delete</code></pre>
                 <li>A general-purpose Git service for arbitrary source-code repositories. Optional Git handoff exists only for Artifact Server artifacts.</li>
                 <li>Installing packages or turning source code into a finished application.</li>
                 <li>Code inside an artifact that must run on the server.</li>
-                <li>Media conversion, thumbnails, ZIP extraction, Markdown rendering, source-code highlighting, custom PDF viewing, or specialized binary comparisons in the first release.</li>
+                <li>Media conversion, thumbnails, ZIP extraction, server-side document or Markdown conversion, syntax highlighting for standalone source files, custom PDF viewing, or specialized binary comparisons in the first release. Review renders declared Markdown files in the browser (see <a href="#markdown-preview">Read Markdown as a document</a>).</li>
                 <li>Fetching arbitrary source URLs from the server.</li>
                 <li>Add-ons that run inside Artifact Server.</li>
                 <li>A separate Artifact Server-managed member list for every project or artifact. Projects use installation membership. Plannotator may authorize a narrow delegated request before sending it.</li>
@@ -3962,7 +4023,7 @@ artifact_delete</code></pre>
             <article class="decision-item"><p>An artifact may have up to 20 normalized tags for exact filtering. Tags belong to the artifact, persist across version changes and tombstones, and are replaced through one authorized, idempotent, audited operation. The first release has no tag hierarchy or per-version tags.</p></article>
             <article class="decision-item"><p>Comparisons use canonical manifests and changed text. Binary comparison shows metadata and links. Git is not required.</p></article>
             <article class="decision-item"><p>Git handoff is an optional private copy that is off by default and never selected automatically. Configuring Cloudflare Artifacts makes it available but copies nothing until an administrator estimates and enables selected projects or explicitly selects all projects. Each artifact has its own repository. The normal object store remains authoritative, and Git failure or a copy budget never blocks or loses a saved version.</p></article>
-            <article class="decision-item"><p>Account required and public link are the only two read settings. A public link opens only the current version; history and comparisons still require an account. Every admitted human member may manage project artifacts; services require explicit capabilities.</p></article>
+            <article class="decision-item"><p>Account required, public link, and restricted are the read settings. A public link opens only the current version; history and comparisons still require an account. A restricted artifact is visible to and manageable by only its owner and administrators, never has a public link, and never leaves the server through Git history; one application-layer gate applies the rule to every read (decision 0035). Every admitted human member may manage the other project artifacts; services require explicit capabilities.</p></article>
             <article class="decision-item"><p>One installation represents one person, team, or company and contains projects. Every artifact belongs to one project. A new installation creates a default project. There is no organization switcher or separate Artifact Store object.</p></article>
             <article class="decision-item"><p>Projects use installation membership and have no separate member list or access-control list in the first release. Project identity is enforced by storage, authorization, HTTP, MCP, browser sessions, audit, backup, and restore.</p></article>
             <article class="decision-item"><p>One Artifact Server installation may connect to one Plannotator organization. Each Plannotator project pairs with one Artifact Server project. Workspaces reference project artifacts and versions; they do not own artifact storage.</p></article>

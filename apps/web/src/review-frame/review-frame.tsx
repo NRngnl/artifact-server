@@ -1,14 +1,17 @@
 import {
   HtmlViewer,
   type Annotation,
+  type HtmlDraft,
   type ViewerHandle,
 } from "@plannotator/ui/components/html-viewer";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { z } from "zod";
 
 import { withBaseHref } from "./base-href.ts";
 import {
   hostMessageSchema,
   reviewAnchorFrom,
+  reviewLinkSchema,
   reviewProtocolVersion,
   type FrameMessage,
   type ReviewAnnotation,
@@ -21,9 +24,17 @@ interface ReviewSession {
   readonly annotations: Annotation[];
   readonly entryPath: string;
   readonly html: string;
+  readonly linkRelay: boolean;
   readonly readOnly: boolean;
   readonly supportsAnnotateMode: boolean;
 }
+
+/** The click a generated Markdown document reports from its opaque sandbox. */
+const documentLinkSchema = z.object({
+  kind: z.enum(["external", "path"]),
+  target: z.string(),
+  type: z.literal("as-markdown-link"),
+}).strict();
 
 /** Project one host thread into the record the viewer paints and numbers. */
 function toAnnotation(review: ReviewAnnotation): Annotation {
@@ -35,7 +46,7 @@ function toAnnotation(review: ReviewAnnotation): Annotation {
     originalText: review.anchor?.originalText ?? "",
     startOffset: 0,
     text: review.body,
-    type: "COMMENT",
+    type: review.anchor === null ? "GLOBAL_COMMENT" : "COMMENT",
   };
   const anchor = review.anchor;
   if (anchor === null) return annotation;
@@ -52,6 +63,7 @@ function sessionFrom(init: ReviewInit): ReviewSession {
     annotations: init.annotations.map(toAnnotation),
     entryPath: init.entryPath,
     html: withBaseHref(init.html, init.baseHref),
+    linkRelay: init.linkRelay ?? false,
     readOnly: init.readOnly,
     supportsAnnotateMode: init.annotateModeActive !== undefined,
   };
@@ -76,6 +88,8 @@ export function ReviewFrame(): React.ReactNode {
   const [session, setSession] = useState<ReviewSession | null>(null);
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
   const viewerRef = useRef<ViewerHandle | null>(null);
+  const draftRef = useRef<HtmlDraft | null>(null);
+  const selectedRef = useRef<string | null>(null);
   const paintedIdsRef = useRef<ReadonlySet<string>>(new Set<string>());
 
   const send = useCallback((message: FrameMessage): void => {
@@ -95,7 +109,7 @@ export function ReviewFrame(): React.ReactNode {
       if (message.type === "as-review-init") {
         applyTheme(message);
         paintedIdsRef.current = new Set(
-          message.annotations.map((annotation) => annotation.threadId),
+          message.annotations.filter((item) => item.anchor !== null).map((item) => item.threadId),
         );
         setSession(sessionFrom(message));
         return;
@@ -119,6 +133,21 @@ export function ReviewFrame(): React.ReactNode {
         );
         return;
       }
+      if (message.type === "as-review-edit-selection") {
+        const draft = draftRef.current;
+        if (draft === null || draft.serial !== message.serial) return;
+        if (message.action === "clear") viewerRef.current?.cancelDraft();
+        else if (message.key !== undefined && draft.targets.some(({key}) => key === message.key)) {
+          if (message.action === "remove") viewerRef.current?.removeDraftTarget(message.key);
+          else if (message.action === "flash") viewerRef.current?.flashDraftTarget(message.key);
+          else viewerRef.current?.pickDraftTarget(message.key, message.action === "pick");
+        }
+        return;
+      }
+      if (message.threadId !== null && message.threadId === selectedRef.current) {
+        viewerRef.current?.scrollToAnnotation(message.threadId);
+      }
+      selectedRef.current = message.threadId;
       setSelectedThreadId(message.threadId);
     };
     if (framed) {
@@ -130,45 +159,75 @@ export function ReviewFrame(): React.ReactNode {
     };
   }, [send]);
 
+  // Only a generated Markdown document carries the link relay script. Any
+  // other document's messages are ignored, and every relayed link is
+  // revalidated here and again by the host before it is opened or selected.
+  const linkRelay = session?.linkRelay ?? false;
+  useEffect(() => {
+    if (!linkRelay) return undefined;
+    const onMessage = (event: MessageEvent<unknown>): void => {
+      if (event.origin !== "null") return;
+      const fromViewer = Array.from(document.querySelectorAll("iframe"))
+        .some((frame) => frame.contentWindow === event.source);
+      if (!fromViewer) return;
+      const parsed = documentLinkSchema.safeParse(event.data);
+      if (!parsed.success) return;
+      const link = reviewLinkSchema.safeParse(parsed.data.kind === "external"
+        ? {href: parsed.data.target, kind: "external"}
+        : {kind: "path", path: parsed.data.target});
+      if (!link.success) return;
+      send({link: link.data, type: "as-review-open-link", v: reviewProtocolVersion});
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, [linkRelay, send]);
+
   // The viewer paints marks for its initial prop set when the bridge reports
-  // ready; every later arrival or removal is reconciled by id so a replaced
-  // optimistic annotation leaves no orphan marker behind.
+  // ready. Reconcile subsequent changes by id, including resolved threads.
   const annotations = session?.annotations;
   useEffect(() => {
     const viewer = viewerRef.current;
     if (viewer === null || annotations === undefined) return;
     const painted = paintedIdsRef.current;
-    const next = new Set(annotations.map((annotation) => annotation.id));
+    const placed = annotations.filter((annotation) => annotation.type !== "GLOBAL_COMMENT");
+    const next = new Set(placed.map((annotation) => annotation.id));
     for (const id of painted) {
       if (!next.has(id)) viewer.removeHighlight(id);
     }
-    const added = annotations.filter(
+    const added = placed.filter(
       (annotation) => !painted.has(annotation.id),
     );
     if (added.length > 0) viewer.applySharedAnnotations(added);
     paintedIdsRef.current = next;
   }, [annotations]);
 
-  const handleAdd = useCallback((annotation: Annotation): void => {
-    setSession((current) =>
-      current === null
-        ? current
-        : {...current, annotations: [...current.annotations, annotation]}
-    );
+  const handleDraft = useCallback((draft: HtmlDraft | null): void => {
+    if (draft === null && draftRef.current === null) return;
+    draftRef.current = draft;
     send({
-      anchor: reviewAnchorFrom(
-        annotation.originalText,
-        annotation.htmlAnchor,
-        annotation.htmlAdditionalTargets,
-      ),
-      body: annotation.text ?? "",
-      originalText: annotation.originalText,
-      type: "as-review-submit",
+      selection: draft === null ? null : {
+        anchor: reviewAnchorFrom(
+          draft.text,
+          draft.anchor ?? undefined,
+          draft.targets.slice(1).map(({anchor, label, text}) => {
+            if (anchor !== null && label !== undefined) return {anchor, label, text};
+            if (anchor !== null) return {anchor, text};
+            if (label !== undefined) return {label, text};
+            return {text};
+          }),
+        ),
+        draftPositions: draft.targets.map(({draftPosition}) => draftPosition ?? null),
+        keys: draft.targets.map(({key}) => key),
+        label: draft.targets[0]?.label,
+        serial: draft.serial,
+      },
+      type: "as-review-selection",
       v: reviewProtocolVersion,
     });
   }, [send]);
 
   const handleSelect = useCallback((threadId: string | null): void => {
+    selectedRef.current = threadId;
     setSelectedThreadId(threadId);
     send({threadId, type: "as-review-select", v: reviewProtocolVersion});
   }, [send]);
@@ -201,7 +260,7 @@ export function ReviewFrame(): React.ReactNode {
       hideControls
       inputMethod="pinpoint"
       mode="comment"
-      onAddAnnotation={handleAdd}
+      onDraftChange={handleDraft}
       onAnnotateModeExit={session.supportsAnnotateMode
         ? () => requestAnnotateMode(false)
         : undefined}

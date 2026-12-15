@@ -1,7 +1,7 @@
 import {Effect, Layer, ManagedRuntime, Option, Redacted, Schema} from "effect";
 import type {JWTPayload} from "jose";
 
-import {accessBrowserLogin} from "./access-browser-login.js";
+import {accessAdmissionPolicy, accessBrowserLogin} from "./access-browser-login.js";
 import {validateContentHostSuffix} from "../../../src/core/content-host-policy.js";
 import {contentHostSuffix, tokenFromContentHostname} from "../../../src/http/content-host.js";
 
@@ -62,6 +62,8 @@ import {
 } from "../../../src/identity/oidc-identity-provider.js";
 import {createWorkOsHostedAuthentication} from
   "../../../src/identity/workos-hosted-authentication.js";
+import {parseOidcAdmissionPolicy} from
+  "../../../src/identity/oidc-admission-policy.js";
 
 /** Bindings and variables the deployed Artifact Server worker reads. */
 export interface WorkerEnvironment {
@@ -83,6 +85,8 @@ export interface WorkerEnvironment {
   readonly ARTIFACT_SERVER_CLOUDFLARE_ARTIFACTS_NAMESPACE?: string;
   readonly ARTIFACT_SERVER_D1_DATABASE: D1Database;
   readonly ARTIFACT_SERVER_INSTALLATION_ID: string;
+  readonly ARTIFACT_SERVER_OIDC_AUTO_ADMIT?: string;
+  readonly ARTIFACT_SERVER_OIDC_ALLOWED_EMAIL_DOMAINS?: string;
   readonly ARTIFACT_SERVER_OIDC_CLIENT_ID?: string;
   readonly ARTIFACT_SERVER_OIDC_CLIENT_SECRET?: string;
   readonly ARTIFACT_SERVER_OIDC_ISSUER?: string;
@@ -205,6 +209,17 @@ async function createCloudflareRuntime(
 ): Promise<CloudflareRuntime> {
   validateEnvironment(environment);
   const sessionLifetime = sessionLifetimeMilliseconds(environment);
+  const trustedBrowserLogin = accessBrowserLogin(environment, verifiedAccessClaims);
+  const oidcIdentityProvider = oidcAuthentication(environment);
+  const accessPolicy = accessAdmissionPolicy(environment);
+  const admissionPolicy = trustedBrowserLogin !== undefined
+    ? accessPolicy
+    : oidcIdentityProvider === null ? null :
+    parseOidcAdmissionPolicy(
+      requireEnvironmentValue(environment.ARTIFACT_SERVER_OIDC_ISSUER),
+      environment.ARTIFACT_SERVER_OIDC_AUTO_ADMIT,
+      environment.ARTIFACT_SERVER_OIDC_ALLOWED_EMAIL_DOMAINS,
+    );
   await migrateD1(
     environment.ARTIFACT_SERVER_D1_DATABASE,
     environment.ARTIFACT_SERVER_INSTALLATION_ID,
@@ -221,8 +236,6 @@ async function createCloudflareRuntime(
     environment.ARTIFACT_SERVER_INSTALLATION_ID,
   );
   const gitHistory = await initializeGitHistory(environment, repository, blobs);
-  const trustedBrowserLogin = accessBrowserLogin(environment, verifiedAccessClaims);
-  const oidcIdentityProvider = oidcAuthentication(environment);
   const hostedAuthentication = await workOsAuthentication(environment);
   const browserAccess = trustedBrowserLogin !== undefined
     ? privateTeamBrowserAccess(browserLoginKinds.cloudflareAccess)
@@ -235,8 +248,6 @@ async function createCloudflareRuntime(
     apiToken: Redacted.make(environment.ARTIFACT_SERVER_API_TOKEN, {
       label: "cloudflare-api-token",
     }),
-    autoAdmitExternalMembers:
-      environment.ARTIFACT_SERVER_AUTO_ADMIT_OIDC_MEMBERS === "true",
     blobs,
     bootstrapAdministratorEmail:
       environment.ARTIFACT_SERVER_BOOTSTRAP_ADMIN_EMAIL,
@@ -258,6 +269,11 @@ async function createCloudflareRuntime(
     sessionLifetimeMilliseconds: sessionLifetime,
     staging,
   };
+  if (admissionPolicy !== null) {
+    Object.assign(applicationAdapters, {
+      externalIdentityAdmissionPolicy: admissionPolicy,
+    });
+  }
   if (gitHistory.provider !== null) {
     Object.assign(applicationAdapters, {gitHistoryProvider: gitHistory.provider});
   }
@@ -427,6 +443,8 @@ function oidcValues(
   environment: WorkerEnvironment,
 ): readonly (string | undefined)[] {
   return [
+    environment.ARTIFACT_SERVER_OIDC_AUTO_ADMIT,
+    environment.ARTIFACT_SERVER_OIDC_ALLOWED_EMAIL_DOMAINS,
     environment.ARTIFACT_SERVER_OIDC_CLIENT_ID,
     environment.ARTIFACT_SERVER_OIDC_CLIENT_SECRET,
     environment.ARTIFACT_SERVER_OIDC_ISSUER,
