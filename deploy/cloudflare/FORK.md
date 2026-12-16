@@ -159,8 +159,26 @@ members and adding active members plus the bootstrap administrator.
 
 ## Upstream sync status
 
-Last reviewed against upstream `main` at `dce7e5e` (2026-12-15). Since the
-previous review (`e9dc34e`), upstream added opt-in OIDC automatic admission
+Last reviewed against upstream `main` at `94b48e2` (v0.2.0, 2026-12-16). Since
+the previous review (`dce7e5e`), upstream added Amazon RDS IAM database
+authentication for PostgreSQL (short-lived IAM tokens instead of a static
+password, with Helm and deployment docs), let Review render an artifact's own
+embedded pages by adding a content-host-only `frame-src` to the review frame
+policy (CMT-023), bumped DOMPurify and GitHub Actions, and released v0.2.0.
+None of these overlap a fork change, so nothing was dropped in this sync:
+
+- Upstream's new `frame-src` directive reuses the review frame's content
+  sources, so on flat content hosts it allows only the issued content host,
+  like the fork's script, style, and fetch sources. An artifact's embedded
+  pages load from the same lease host and still render.
+- The upstream browser test for nested frames expected the frame URL to be
+  exactly `/review-frame`; the fork's frame URL carries `?content-host=`, so
+  that one assertion was relaxed to check the path and query prefix.
+- RDS IAM authentication applies to the PostgreSQL storage runtime only; the
+  Cloudflare Worker uses D1 and is unaffected.
+
+Earlier sync (`e9dc34e` to `dce7e5e`, 2026-12-15): upstream added opt-in OIDC
+automatic admission
 (`oidcAutoAdmit`, `oidcAllowedEmailDomains`, AUTH-037, decision 0033), OIDC
 group roles with Keycloak directory sync (AUTH-040 to AUTH-044), artifact
 owners with an opt-in `restricted` access setting and owner handover

@@ -110,8 +110,12 @@ test.describe("Review nested frames", () => {
       await expect.poll(() => refused.filter((text) => text.includes("frame-src")).length).toBe(2);
       expect(refused.some((text) => text.includes(appUrl))).toBe(true);
       expect(refused.some((text) => text.includes("https://blocked.example/"))).toBe(true);
-      expect(page.frames().map((frame) => frame.url()).filter((url) => url.startsWith(appUrl)))
-        .toEqual([reviewUrl, `${appUrl}/review-frame`]);
+      // Fork: the review frame URL names the issued content host
+      // (`/review-frame?content-host=<host>`) so the frame CSP can allow it.
+      const appFrames = page.frames().map((frame) => frame.url()).filter((url) => url.startsWith(appUrl));
+      expect(appFrames).toHaveLength(2);
+      expect(appFrames[0]).toBe(reviewUrl);
+      expect(appFrames[1]?.startsWith(`${appUrl}/review-frame?content-host=`)).toBe(true);
       expect(page.url()).toBe(reviewUrl);
     } finally {
       await stopBrowserFixture(fixture);
