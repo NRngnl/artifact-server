@@ -2908,6 +2908,20 @@ requirements:
         run: project/evidence/html-fragment-navigation-browser.json
         recorded_at: "2026-12-07T23:37:54.642Z"
 
+  - id: CMT-023
+    kind: behavior
+    behavior: HTML Review previews render the pages an artifact embeds from its own version, while every embedded page stays inside the opaque-origin sandbox and other origins stay blocked.
+    owner: artifact-comments
+    source: {file: artifact-comments-spec.md, anchor: html-embedded-pages}
+    acceptance:
+      behavior: {id: CMT-023-B, description: "Open a multi-file artifact whose entry page embeds its own pages with eager, lazy, and script-created iframes, and observe each page, its relative image, and its own nested page render without a Content Security Policy refusal."}
+      failure: {id: CMT-023-F, description: "An embedded page keeps an opaque origin with no cookie, storage, parent, top-navigation, or application API access, and frames that name the application origin or another origin are refused."}
+    deployments: *all
+    status: implementing
+    proof_gap: Local Chromium browser tests prove rendering and isolation. Durable evidence, Firefox, WebKit, and team-deployment runs remain unrecorded.
+    depends_on: [CMT-014]
+    evidence: []
+
   - id: ADM-001
     kind: behavior
     behavior: Artifact Server ships one canonical React application for Review and settings, plus the isolated Review frame; every former application route redirects to the equivalent canonical destination without serving or loading a legacy application bundle.
@@ -4423,6 +4437,20 @@ requirements:
     deployments: [single_server, kubernetes]
     status: specified
     depends_on: [OPS-003, OPS-004, DEP-005, DEP-006]
+    evidence: []
+
+  - id: OPS-012
+    kind: security
+    behavior: An external-storage process on Amazon RDS can authenticate to Postgres with an IAM authentication token that it signs for each new connection, so no long-lived database password exists, and it refuses any configuration that could send a token without TLS or sign it for a different host or user than it connects to.
+    owner: operations
+    source: {file: phase-6-packaging.md, anchor: aws-rds-iam-database-authentication}
+    acceptance:
+      behavior: {id: OPS-012-B, description: "Rotate the credential a Postgres role accepts while the process runs and observe that every new connection authenticates with the token source's latest value, including after the open connection is dropped."}
+      failure: {id: OPS-012-F, description: "A token that cannot be signed fails startup before any connection, a rejected token fails the first connection without echoing the token, and a URL that carries a password is refused without echoing it."}
+    deployments: [single_server, kubernetes, aws]
+    status: implementing
+    proof_gap: Configuration validation (password in URL, missing user, TLS off, host, port, user and password overrides, region), the local token signature shape, and pool behavior against a real Postgres are tested. No test connects to a real Amazon RDS instance with an IAM token, because a local Postgres cannot verify an AWS signature; that evidence needs a live AWS run. Helm chart rendering for the new values is checked by hand and is not part of the static chart gate.
+    depends_on: [OPS-003, DEP-006]
     evidence: []
 
   - id: REL-001
